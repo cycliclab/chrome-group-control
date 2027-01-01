@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -119,7 +120,7 @@ func TestPostgresStoreIntegration(t *testing.T) {
 		Version:       "2.1.0",
 		ArtifactURL:   "https://releases.example.com/cgc-node-agent-2.1.0",
 		SHA256Hex:     strings.Repeat("b", 64),
-		Signature:     []byte{0xde, 0xad, 0xbe, 0xef},
+		Signature:     bytes.Repeat([]byte{0xab}, 64),
 		RingsJSON:     json.RawMessage(`{"0":["pg-int-node-01"]}`),
 		CurrentRing:   0,
 		State:         "baking",
