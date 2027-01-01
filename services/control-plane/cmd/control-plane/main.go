@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"time"
 
+	_ "github.com/jackc/pgx/v5/stdlib"
+
 	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/api"
 	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/gateway"
 	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/lease"
@@ -43,6 +45,9 @@ func main() {
 			os.Exit(1)
 		}
 		defer db.Close()
+		db.SetMaxOpenConns(envIntOr("CGC_DB_MAX_OPEN_CONNS", 25))
+		db.SetMaxIdleConns(envIntOr("CGC_DB_MAX_IDLE_CONNS", 10))
+		db.SetConnMaxLifetime(30 * time.Minute)
 		pingCtx, pingCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		err = db.PingContext(pingCtx)
 		pingCancel()
