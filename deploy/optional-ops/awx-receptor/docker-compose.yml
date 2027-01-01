@@ -1,0 +1,53 @@
+services:
+  awx-postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: awx
+      POSTGRES_USER: awx
+      POSTGRES_PASSWORD: ${AWX_POSTGRES_PASSWORD:?AWX_POSTGRES_PASSWORD must be set}
+    volumes:
+      - awx_pgdata:/var/lib/postgresql/data
+    networks:
+      - ops-internal
+
+  awx-redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    networks:
+      - ops-internal
+
+  awx-web:
+    image: quay.io/ansible/awx:24.6.1
+    restart: unless-stopped
+    depends_on:
+      - awx-postgres
+      - awx-redis
+    environment:
+      DATABASE_HOST: awx-postgres
+      DATABASE_NAME: awx
+      DATABASE_USER: awx
+      DATABASE_PASSWORD: ${AWX_POSTGRES_PASSWORD:?AWX_POSTGRES_PASSWORD must be set}
+      SECRET_KEY: ${AWX_SECRET_KEY:?AWX_SECRET_KEY must be set}
+    ports:
+      - "127.0.0.1:8052:8052"
+    networks:
+      - ops-internal
+
+  receptor:
+    image: quay.io/ansible/receptor:1.5.2
+    restart: unless-stopped
+    command: ["receptor", "--config", "/etc/receptor/receptor.conf"]
+    volumes:
+      - ./receptor.conf:/etc/receptor/receptor.conf:ro
+      - receptor_sock:/var/run/receptor
+    networks:
+      - ops-internal
+
+volumes:
+  awx_pgdata:
+  receptor_sock:
+
+networks:
+  ops-internal:
+    driver: bridge

@@ -1,0 +1,61 @@
+---
+# Lightweight stateless Ansible CLI playbook for OS bootstrapping and pure Chrome setup.
+# Designed for 10-100 node core fleets with zero AWX/Teleport runtime dependency.
+- name: Bootstrap Linux Chrome Worker Node (Lean Core)
+  hosts: chrome_nodes
+  become: true
+  vars:
+    cgc_user: cgc
+    cgc_releases_root: /opt/cgc/releases
+    cgc_data_root: /var/lib/cgc
+    chrome_deb_url: "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb"
+
+  tasks:
+    - name: Ensure dedicated cgc system user exists
+      ansible.builtin.user:
+        name: "{{ cgc_user }}"
+        system: true
+        shell: /usr/sbin/nologin
+        create_home: false
+
+    - name: Create decoupled A/B release slots and persistent Chrome data roots
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ cgc_user }}"
+        group: "{{ cgc_user }}"
+        mode: "0750"
+      loop:
+        - "{{ cgc_releases_root }}"
+        - "{{ cgc_releases_root }}/slot-a"
+        - "{{ cgc_releases_root }}/slot-b"
+        - "{{ cgc_data_root }}/profiles"
+        - "{{ cgc_data_root }}/downloads"
+
+    - name: Install baseline OS packages for headless X11/Wayland Chrome runtime
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - curl
+          - gnupg
+          - fonts-liberation
+          - libnss3
+          - xdg-utils
+        state: present
+        update_cache: true
+
+    - name: Download official google-chrome-stable package
+      ansible.builtin.get_url:
+        url: "{{ chrome_deb_url }}"
+        dest: /tmp/google-chrome-stable_current_amd64.deb
+        mode: "0644"
+
+    - name: Install pure google-chrome-stable without automation flags
+      ansible.builtin.apt:
+        deb: /tmp/google-chrome-stable_current_amd64.deb
+        state: present
+
+    - name: Remove temporary installer archive
+      ansible.builtin.file:
+        path: /tmp/google-chrome-stable_current_amd64.deb
+        state: absent

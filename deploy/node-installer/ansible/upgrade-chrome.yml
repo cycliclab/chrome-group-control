@@ -1,0 +1,28 @@
+---
+# Stateless Ansible CLI playbook for staged google-chrome-stable upgrades.
+# Strictly preserves all Chrome --user-data-dir profiles under /var/lib/cgc/profiles.
+- name: Staged Upgrade of google-chrome-stable (Preserving User Profiles)
+  hosts: chrome_nodes
+  serial: "20%"
+  become: true
+  vars:
+    cgc_profile_root: /var/lib/cgc/profiles
+
+  tasks:
+    - name: Abort if active task-scoped Chrome processes are still running on target node
+      ansible.builtin.command: pgrep -x chrome
+      register: active_chrome
+      failed_when: active_chrome.rc == 0
+      changed_when: false
+
+    - name: Update apt metadata and upgrade google-chrome-stable only
+      ansible.builtin.apt:
+        name: google-chrome-stable
+        state: latest
+        update_cache: true
+
+    - name: Verify Chrome profile directory remains intact after package upgrade
+      ansible.builtin.stat:
+        path: "{{ cgc_profile_root }}"
+      register: profile_stat
+      failed_when: not profile_stat.stat.exists or not profile_stat.stat.isdir
