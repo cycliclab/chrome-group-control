@@ -1,6 +1,7 @@
 package api
 
-import (	"context"
+import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -9,10 +10,8 @@ import (	"context"
 	"fmt"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
-	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/canary"
 	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/gateway"
 	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/model"
 	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/store"
@@ -46,8 +45,6 @@ type Server struct {
 	hub      *gateway.Hub
 	cfg      Config
 	mux      *http.ServeMux
-	canaryMu sync.RWMutex
-	rollouts map[string]*canary.Controller
 }
 
 type actor struct {
@@ -67,7 +64,6 @@ func NewServer(s store.Store, hub *gateway.Hub, cfg Config) *Server {
 		hub:      hub,
 		cfg:      cfg,
 		mux:      http.NewServeMux(),
-		rollouts: make(map[string]*canary.Controller),
 	}
 	srv.registerRoutes()
 	return srv

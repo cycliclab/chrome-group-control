@@ -111,3 +111,31 @@ jobs:
           ROW_COUNT=$(psql -h 127.0.0.1 -U cgc -d cgc_test -tAc "SELECT count(*) FROM audit_logs WHERE decision = 'ALLOWED';")
           echo "audit_logs protected row count: ${ROW_COUNT}"
           test "${ROW_COUNT}" = "1"
+
+      - name: Apply 0002_canary_rollouts.sql (idempotent) and verify constraints + CAS
+        env:
+          PGPASSWORD: cgc_test_password
+        run: |
+          psql -h 127.0.0.1 -U cgc -d cgc_test -v ON_ERROR_STOP=1 -f services/control-plane/migrations/0002_canary_rollouts.sql
+          psql -h 127.0.0.1 -U cgc -d cgc_test -v ON_ERROR_STOP=1 -f services/control-plane/migrations/0002_canary_rollouts.sql
+          SHA=$(printf 'a%.0s' {1..64})
+          SIG_HEX=$(printf 'ab%.0s' {1..64})
+          psql -h 127.0.0.1 -U cgc -d cgc_test -v ON_ERROR_STOP=1 -c "INSERT INTO canary_rollouts (id, component, version, artifact_url, sha256, signature, rings_json, current_ring, state, bake_window_sec, ring_started_at) VALUES ('ci-rollout-1', 'cgc-node-agent', '2.2.0', 'https://releases.example.com/a', '${SHA}', decode('${SIG_HEX}', 'hex'), '{\"0\":[\"node-01\"]}'::jsonb, 0, 'baking', 120, NOW());"
+          # Invalid state must fail CHECK constraint
+          if psql -h 127.0.0.1 -U cgc -d cgc_test -v ON_ERROR_STOP=1 -c "INSERT INTO canary_rollouts (id, component, version, artifact_url, sha256, signature, rings_json, current_ring, state) VALUES ('ci-bad-state', 'cgc-node-agent', '2.2.0', 'https://releases.example.com/a', '${SHA}', decode('${SIG_HEX}', 'hex'), '{}'::jsonb, 0, 'invalid');" 2>/dev/null; then
+            echo "ERROR: invalid state unexpectedly passed CHECK"
+            exit 1
+          fi
+          # Invalid ring must fail CHECK constraint
+          if psql -h 127.0.0.1 -U cgc -d cgc_test -v ON_ERROR_STOP=1 -c "INSERT INTO canary_rollouts (id, component, version, artifact_url, sha256, signature, rings_json, current_ring, state) VALUES ('ci-bad-ring', 'cgc-node-agent', '2.2.0', 'https://releases.example.com/a', '${SHA}', decode('${SIG_HEX}', 'hex'), '{}'::jsonb, 3, 'baking');" 2>/dev/null; then
+            echo "ERROR: invalid current_ring unexpectedly passed CHECK"
+            exit 1
+          fi
+          # Optimistic CAS update (version 1 -> 2) succeeds, stale version 1 affects 0 rows
+          NEW_VER=$(psql -h 127.0.0.1 -U cgc -d cgc_test -v ON_ERROR_STOP=1 -qtAc "UPDATE canary_rollouts SET state = 'rolled_back', rolled_back_at = NOW(), record_version = record_version + 1, updated_at = NOW() WHERE id = 'ci-rollout-1' AND record_version = 1 RETURNING record_version;")
+          test "${NEW_VER}" = "2"
+          STALE_OUT=$(psql -h 127.0.0.1 -U cgc -d cgc_test -v ON_ERROR_STOP=1 -qtAc "UPDATE canary_rollouts SET state = 'baking', record_version = record_version + 1 WHERE id = 'ci-rollout-1' AND record_version = 1 RETURNING record_version;")
+          test -z "${STALE_OUT}"
+          ROLLED_COUNT=$(psql -h 127.0.0.1 -U cgc -d cgc_test -tAc "SELECT count(*) FROM canary_rollouts WHERE id = 'ci-rollout-1' AND state = 'rolled_back' AND record_version = 2;")
+          echo "canary_rollouts verified count: ${ROLLED_COUNT}"
+          test "${ROLLED_COUNT}" = "1"

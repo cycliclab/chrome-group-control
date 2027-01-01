@@ -17,6 +17,9 @@ var (
 	ErrInvalidTransition = errors.New("invalid task state transition")
 	ErrInvalidPath       = errors.New("invalid jailed path")
 	ErrPermissionDenied  = errors.New("permission denied")
+	ErrRolloutNotFound   = errors.New("canary rollout not found")
+	ErrRolloutExists     = errors.New("canary rollout already exists")
+	ErrRolloutConflict   = errors.New("canary rollout concurrent update conflict")
 )
 
 // Store defines the control-plane persistence contract.
@@ -39,4 +42,8 @@ type Store interface {
 	UpdateSettings(ctx context.Context, settings model.FleetSettings) (model.FleetSettings, error)
 	AppendAudit(ctx context.Context, entry model.AuditLog) error
 	ListAuditLogs(ctx context.Context, limit int) ([]model.AuditLog, error)
+	CreateCanaryRollout(ctx context.Context, rollout model.CanaryRollout) (model.CanaryRollout, error)
+	GetCanaryRollout(ctx context.Context, rolloutID string) (model.CanaryRollout, error)
+	UpdateCanaryRollout(ctx context.Context, rollout model.CanaryRollout, expectedVersion int64) (model.CanaryRollout, error)
+	CountCanaryRollouts(ctx context.Context) (int, error)
 }
