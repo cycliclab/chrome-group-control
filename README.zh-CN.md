@@ -1,12 +1,12 @@
 # Chrome Group Control（v2 生产级控制面架构）
 
-面向多节点 Linux Chrome 集群的生产级编排方案：由 **Headscale `v0.29.9` 零信任组网**、**独立 Go `1.24` 控制面 + PostgreSQL 16**、**纯出站 Node Agent + 回环 Selkies `v2.3.1`** 以及 **100% 无状态 DeepSeek Harness（`dsh 0.3.0-rc.4`）瘦客户端插件**（`packages/dsh-plugin`）组成。
+面向多节点 Linux Chrome 集群的生产级编排方案：由 **Headscale `v0.29.9` 零信任组网**、**独立 Go `1.24` 控制面 + PostgreSQL 16**、**纯出站 Node Agent + 回环 Selkies `v2.3.1`** 以及 **100% 无状态 DeepSeek Harness（`dsh 0.3.0-rc.5`）瘦客户端插件**（`packages/dsh-plugin`）组成。
 
 [English Documentation](./README.md)
 
-## 第一部分 — 本地源码加载 DSH 瘦客户端插件
+## 第一部分: 本地源码加载 DSH 瘦客户端插件
 
-在任意运行 Node `^24.22.3 || >=26.13.1` 的 `@deepseek-ai/dsh@0.3.0-rc.4` Headless 实例上直接从仓库构建并加载插件：
+在任意运行 Node `^24.22.3 || >=26.13.1` 的 `@deepseek-ai/dsh@0.3.0-rc.5` Headless 实例上直接从仓库构建并加载插件：
 
 ```bash
 npm --prefix packages/dsh-plugin install
@@ -36,7 +36,7 @@ dsh web --dump-config
 - **零视频流静态 WebP 群控墙**：仅拉取按需静态 WebP `<img>`（支持 `ETag` / `304`），多节点广播强制二次确认（`403 APPROVAL_REQUIRED`）。
 - **墙内集群与节点配置面板**：在 `GroupControlWall` 内直接配置全局 `FleetSettings` 及单节点 `chrome_profile_dir` / `chrome_download_dir`，在非回环 Tailnet 浏览器来源下完整可用（#9103）。
 
-## 第二部分 — 自托管控制面与节点集群部署
+## 第二部分: 自托管控制面与节点集群部署
 
 1. **零信任组网与中继（`deploy/headscale/`、`deploy/derper/`）**
    - 锁定 Headscale `v0.29.9` + Litestream `0.5.17` 持续备份；fail-closed 独立 `derper`（`-verify-client-url-fail-open=false`）与 4 标签 HuJSON `grants` 策略，禁止 `chrome-node` 横向互通及 `operator -> chrome-node` 直连绕过。
@@ -58,4 +58,4 @@ python3 scripts/verify-hygiene.py --require-dist
 
 ## 许可证
 
-MIT — 详见 [`LICENSE`](./LICENSE)。
+MIT: 详见 [`LICENSE`](./LICENSE)。

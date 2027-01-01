@@ -5,7 +5,7 @@ Verifies all seven defense-in-depth security invariants:
 1. Headscale 4-tag HuJSON `grants` isolation (no lateral chrome-node or operator->chrome-node bypass).
 2. Control Plane `role=worker` mTLS unidirectional RBAC and cross-node worker denial.
 3. Path-jail enforcement on configurable `chrome_profile_dir` / `chrome_download_dir`.
-4. DSH 0.3.0-rc.4 runtime guardrails (#16597 Workspace Changes disabled, #14514 NO_PROXY without [::1]).
+4. DSH 0.3.0-rc.5 exact version pin & runtime guardrails (#16597 Workspace Changes disabled, #14514 NO_PROXY without [::1]).
 5. Zero CDP or Chrome automation flags across runtime services and thin DSH plugin.
 6. Append-only PostgreSQL `audit_logs` protection (immutable rules blocking UPDATE/DELETE).
 7. Zero retired legacy v0.1.0 components (`Ntarasiuk/glass`, `mcp__glass__`, `ansible-flow-mcp`) in v2 runtime code/deploy.
@@ -63,6 +63,15 @@ def audit_dsh_guardrails() -> list[str]:
         errors.append("deploy/dsh-web/dsh-web.service must disable DSH_WORKSPACE_CHANGES_ENABLED (#16597)")
     if "[::1]" in active:
         errors.append("deploy/dsh-web/dsh-web.service active NO_PROXY must not contain [::1] (#14514)")
+    env_text = (REPO_ROOT / "deploy/dsh-web/.env.example").read_text(encoding="utf-8")
+    env_active = [l.strip() for l in env_text.splitlines() if l.strip() and not l.strip().startswith("#")]
+    pinned = next((l.split("=", 1)[1].strip() for l in env_active if l.startswith("DSH_PINNED_VERSION=")), "")
+    pkg = json.loads((REPO_ROOT / "packages/dsh-plugin/package.json").read_text(encoding="utf-8"))
+    engine_dsh = pkg.get("engines", {}).get("dsh", "")
+    if pinned != "0.3.0-rc.5":
+        errors.append(f"deploy/dsh-web/.env.example DSH_PINNED_VERSION must be '0.3.0-rc.5' (got {pinned!r})")
+    if engine_dsh != "0.3.0-rc.5":
+        errors.append(f"packages/dsh-plugin/package.json engines.dsh must be '0.3.0-rc.5' (got {engine_dsh!r})")
     return errors
 
 

@@ -1,12 +1,12 @@
 # Chrome Group Control (v2 Production Control Plane)
 
-Production-grade multi-node Linux Chrome fleet orchestration with **zero-trust Headscale mesh**, **independent Go 1.24 Control Plane + PostgreSQL 16**, **outbound-only Node Agent + loopback Selkies v2.3.1**, and a **100% stateless DeepSeek Harness (`dsh 0.3.0-rc.4`) thin client plugin** (`packages/dsh-plugin`).
+Production-grade multi-node Linux Chrome fleet orchestration with **zero-trust Headscale mesh**, **independent Go 1.24 Control Plane + PostgreSQL 16**, **outbound-only Node Agent + loopback Selkies v2.3.1**, and a **100% stateless DeepSeek Harness (`dsh 0.3.0-rc.5`) thin client plugin** (`packages/dsh-plugin`).
 
 [中文文档](./README.zh-CN.md)
 
-## Part 1 — Local DSH Thin Plugin Setup
+## Part 1: Local DSH Thin Plugin Setup
 
-Build and load the stateless thin client plugin directly from this repository into any `@deepseek-ai/dsh@0.3.0-rc.4` Headless instance running Node `^24.22.3 || >=26.13.1`:
+Build and load the stateless thin client plugin directly from this repository into any `@deepseek-ai/dsh@0.3.0-rc.5` Headless instance running Node `^24.22.3 || >=26.13.1`:
 
 ```bash
 npm --prefix packages/dsh-plugin install
@@ -36,7 +36,7 @@ dsh web --dump-config
 - **Zero-Video-Stream Wall**: Static WebP `<img>` cards with `ETag`/`304` caching and explicit confirmation (`403 APPROVAL_REQUIRED`) for multi-node broadcasts.
 - **In-Wall Fleet & Node Config Panel**: Edit `FleetSettings` and per-node `chrome_profile_dir` / `chrome_download_dir` directly inside `GroupControlWall`, even on non-loopback Tailnet browser origins (#9103).
 
-## Part 2 — Self-Hosted Control Plane & Node Fleet Deployment
+## Part 2: Self-Hosted Control Plane & Node Fleet Deployment
 
 1. **Zero-Trust Mesh (`deploy/headscale/`, `deploy/derper/`)**
    - Headscale pinned to `v0.29.9` with continuous Litestream `0.5.17` replication.
@@ -59,4 +59,4 @@ python3 scripts/verify-hygiene.py --require-dist
 
 ## License
 
-MIT — see [`LICENSE`](./LICENSE).
+MIT: see [`LICENSE`](./LICENSE).
