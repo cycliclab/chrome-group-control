@@ -27,7 +27,9 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: "1.24"
-          cache-dependency-path: services/control-plane/go.mod
+          cache-dependency-path: |
+            services/control-plane/go.mod
+            services/node-agent/go.mod
 
       - name: Install dependencies
         run: npm install --no-audit --no-fund
@@ -43,6 +45,12 @@ jobs:
 
       - name: Run Go Control Plane vet & race-enabled tests
         working-directory: services/control-plane
+        run: |
+          go vet ./...
+          go test -race -v ./...
+
+      - name: Run Go Node Agent vet & race-enabled tests
+        working-directory: services/node-agent
         run: |
           go vet ./...
           go test -race -v ./...
