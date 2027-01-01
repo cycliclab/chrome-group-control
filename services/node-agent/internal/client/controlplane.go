@@ -30,6 +30,29 @@ const (
 	maxErrorBodyBytes  = 4096
 )
 
+
+// ErrConflict is returned (via errors.Is) when the Control Plane responds with HTTP 409.
+var ErrConflict = errors.New("client: HTTP 409 conflict")
+
+// HTTPError represents a non-2xx HTTP response from the Control Plane.
+type HTTPError struct {
+	StatusCode int
+	Method     string
+	Path       string
+	Body       string
+}
+
+func (e *HTTPError) Error() string {
+	return fmt.Sprintf("client: %s %s returned HTTP %d: %s", e.Method, e.Path, e.StatusCode, e.Body)
+}
+
+func (e *HTTPError) Unwrap() error {
+	if e.StatusCode == http.StatusConflict {
+		return ErrConflict
+	}
+	return nil
+}
+
 // Config configures the outbound Control Plane worker client.
 type Config struct {
 	BaseURL          string
@@ -96,6 +119,7 @@ type leaseRequest struct {
 	GroupName        string `json:"group_name"`
 	HolderID         string `json:"holder_id"`
 	LeaseDurationSec int    `json:"lease_duration_sec"`
+	MaxClaim         int    `json:"max_claim"`
 }
 
 type progressRequest struct {
@@ -224,7 +248,12 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, respB
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
-		return fmt.Errorf("client: %s %s returned HTTP %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(snippet)))
+		return &HTTPError{
+			StatusCode: resp.StatusCode,
+			Method:     method,
+			Path:       path,
+			Body:       strings.TrimSpace(string(snippet)),
+		}
 	}
 
 	if respBody != nil {
@@ -237,6 +266,14 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, respB
 
 // RenewLease posts a heartbeat/lease renewal to POST /api/v1/worker/nodes/{id}/lease.
 func (c *Client) RenewLease(ctx context.Context) (*LeaseResponse, error) {
+	return c.RenewLeaseWithOptions(ctx, 1)
+}
+
+// RenewLeaseWithOptions posts a heartbeat/lease renewal with explicit max_claim backpressure.
+func (c *Client) RenewLeaseWithOptions(ctx context.Context, maxClaim int) (*LeaseResponse, error) {
+	if maxClaim < 0 {
+		maxClaim = 0
+	}
 	path := fmt.Sprintf("/api/v1/worker/nodes/%s/lease", url.PathEscape(c.cfg.NodeID))
 	req := leaseRequest{
 		Hostname:         c.cfg.Hostname,
@@ -247,6 +284,7 @@ func (c *Client) RenewLease(ctx context.Context) (*LeaseResponse, error) {
 		GroupName:        c.cfg.GroupName,
 		HolderID:         c.cfg.HolderID,
 		LeaseDurationSec: c.cfg.LeaseDurationSec,
+		MaxClaim:         maxClaim,
 	}
 	var resp LeaseResponse
 	if err := c.doJSON(ctx, http.MethodPost, path, req, &resp); err != nil {
