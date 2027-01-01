@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -56,56 +57,163 @@ func forbiddenFlagPrefixes() []string {
 	}
 }
 
-// ValidateJailedPath validates that rawPath is a clean absolute POSIX path
-// without traversal segments, null bytes, or sensitive system roots, and that
-// it resides under at least one prefix in allowedPrefixes.
-func ValidateJailedPath(rawPath string, allowedPrefixes []string) (string, error) {
-	if rawPath == "" {
-		return "", fmt.Errorf("%w: empty path", ErrInvalidPath)
+func checkLexicalSafety(rawPath, label string) (string, error) {
+	if strings.TrimSpace(rawPath) == "" {
+		return "", fmt.Errorf("%w: empty %s", ErrInvalidPath, label)
 	}
 	if strings.ContainsRune(rawPath, '\x00') {
-		return "", fmt.Errorf("%w: null byte in path", ErrInvalidPath)
+		return "", fmt.Errorf("%w: null byte in %s", ErrInvalidPath, label)
 	}
 	if !strings.HasPrefix(rawPath, "/") {
-		return "", fmt.Errorf("%w: path must be absolute: %q", ErrInvalidPath, rawPath)
+		return "", fmt.Errorf("%w: %s must be absolute: %q", ErrInvalidPath, label, rawPath)
 	}
-	if len(allowedPrefixes) == 0 {
-		return "", fmt.Errorf("%w: no allowed prefixes configured", ErrInvalidPath)
-	}
-
 	for _, seg := range strings.Split(rawPath, "/") {
 		if seg == ".." {
-			return "", fmt.Errorf("%w: path traversal segment rejected: %q", ErrInvalidPath, rawPath)
+			return "", fmt.Errorf("%w: %s traversal segment rejected: %q", ErrInvalidPath, label, rawPath)
 		}
 		if seg == ".ssh" {
-			return "", fmt.Errorf("%w: .ssh segment rejected: %q", ErrInvalidPath, rawPath)
+			return "", fmt.Errorf("%w: %s .ssh segment rejected: %q", ErrInvalidPath, label, rawPath)
 		}
 	}
-
 	cleaned := path.Clean(rawPath)
+	if cleaned == "/" {
+		return "", fmt.Errorf("%w: %s must not be root directory /", ErrInvalidPath, label)
+	}
 	for _, root := range forbiddenSystemRoots {
 		if hasPathPrefix(cleaned, root) {
-			return "", fmt.Errorf("%w: forbidden system path %q", ErrInvalidPath, cleaned)
+			return "", fmt.Errorf("%w: forbidden system %s %q", ErrInvalidPath, label, cleaned)
 		}
 	}
+	return cleaned, nil
+}
 
-	for _, rawPrefix := range allowedPrefixes {
-		if rawPrefix == "" || strings.ContainsRune(rawPrefix, '\x00') || !strings.HasPrefix(rawPrefix, "/") {
-			continue
-		}
-		prefix := path.Clean(rawPrefix)
-		if prefix == "/" {
-			continue
-		}
-		if hasPathPrefix(cleaned, prefix) {
-			return cleaned, nil
+func checkResolvedSafety(resolved, label string) error {
+	if resolved == "" || resolved == "/" {
+		return fmt.Errorf("%w: resolved %s must not be root directory /", ErrInvalidPath, label)
+	}
+	for _, seg := range strings.Split(resolved, "/") {
+		if seg == ".ssh" {
+			return fmt.Errorf("%w: resolved %s references .ssh: %q", ErrInvalidPath, label, resolved)
 		}
 	}
+	for _, root := range forbiddenSystemRoots {
+		if hasPathPrefix(resolved, root) {
+			return fmt.Errorf("%w: resolved %s hits forbidden system path %q", ErrInvalidPath, label, resolved)
+		}
+	}
+	return nil
+}
 
-	return "", fmt.Errorf("%w: path %q outside allowed prefixes", ErrInvalidPath, cleaned)
+// resolveNearestExisting walks upward via os.Lstat until it finds an existing
+// path entry, evaluates symlinks on that entry (so dangling symlinks fail closed),
+// and rejoins any non-existent trailing segments.
+func resolveNearestExisting(absPath string) (string, error) {
+	cur := path.Clean(absPath)
+	var missing []string
+	for {
+		_, err := os.Lstat(cur)
+		if errors.Is(err, os.ErrNotExist) {
+			parent := path.Dir(cur)
+			if parent == cur {
+				break
+			}
+			missing = append(missing, path.Base(cur))
+			cur = parent
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("%w: lstat %q: %w", ErrInvalidPath, cur, err)
+		}
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err != nil {
+			return "", fmt.Errorf("%w: unresolvable symlink %q: %w", ErrInvalidPath, cur, err)
+		}
+		for i := len(missing) - 1; i >= 0; i-- {
+			resolved = path.Join(resolved, missing[i])
+		}
+		return path.Clean(resolved), nil
+	}
+	return path.Clean(absPath), nil
+}
+
+// ValidatePrefixList validates every allowed root prefix lexically and after
+// resolving symlinks on its nearest existing ancestor.
+func ValidatePrefixList(prefixes []string) ([]string, error) {
+	if len(prefixes) == 0 {
+		return nil, fmt.Errorf("%w: no allowed prefixes configured", ErrInvalidPath)
+	}
+	resolvedList := make([]string, 0, len(prefixes))
+	for _, rawPrefix := range prefixes {
+		cleaned, err := checkLexicalSafety(rawPrefix, "allowed prefix")
+		if err != nil {
+			return nil, err
+		}
+		resolved, err := resolveNearestExisting(cleaned)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkResolvedSafety(resolved, "allowed prefix"); err != nil {
+			return nil, err
+		}
+		resolvedList = append(resolvedList, resolved)
+	}
+	return resolvedList, nil
+}
+
+// IsSubPath reports whether child resides at or inside parent using
+// symlink-resolved, boundary-safe path matching.
+func IsSubPath(child, parent string) bool {
+	cClean, err := checkLexicalSafety(child, "path")
+	if err != nil {
+		return false
+	}
+	pClean, err := checkLexicalSafety(parent, "prefix")
+	if err != nil {
+		return false
+	}
+	cRes, err := resolveNearestExisting(cClean)
+	if err != nil || checkResolvedSafety(cRes, "path") != nil {
+		return false
+	}
+	pRes, err := resolveNearestExisting(pClean)
+	if err != nil || checkResolvedSafety(pRes, "prefix") != nil {
+		return false
+	}
+	return hasPathPrefix(cRes, pRes)
+}
+
+// ValidateJailedPath validates that rawPath is a clean absolute POSIX path
+// without traversal segments, null bytes, or sensitive system roots, resolves
+// the nearest existing ancestor via EvalSymlinks, and verifies containment
+// within at least one validated prefix in allowedPrefixes.
+func ValidateJailedPath(rawPath string, allowedPrefixes []string) (string, error) {
+	cleaned, err := checkLexicalSafety(rawPath, "path")
+	if err != nil {
+		return "", err
+	}
+	resolvedPrefixes, err := ValidatePrefixList(allowedPrefixes)
+	if err != nil {
+		return "", err
+	}
+	resolvedTarget, err := resolveNearestExisting(cleaned)
+	if err != nil {
+		return "", err
+	}
+	if err := checkResolvedSafety(resolvedTarget, "path"); err != nil {
+		return "", err
+	}
+	for _, prefix := range resolvedPrefixes {
+		if hasPathPrefix(resolvedTarget, prefix) {
+			return resolvedTarget, nil
+		}
+	}
+	return "", fmt.Errorf("%w: path %q outside allowed prefixes", ErrInvalidPath, resolvedTarget)
 }
 
 func hasPathPrefix(target, prefix string) bool {
+	if prefix == "/" {
+		return false
+	}
 	return target == prefix || strings.HasPrefix(target, prefix+"/")
 }
 

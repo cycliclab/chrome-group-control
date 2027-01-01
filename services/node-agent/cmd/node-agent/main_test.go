@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"io"
 	"log/slog"
 	"net/http"
@@ -12,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cycliclab/dsh-chrome-fleet/services/node-agent/internal/chrome"
 	"github.com/cycliclab/dsh-chrome-fleet/services/node-agent/internal/client"
 	"github.com/cycliclab/dsh-chrome-fleet/services/node-agent/internal/fencing"
 )
@@ -337,4 +340,147 @@ func TestReportResultWithRetry5xxFailedAnd409Abort(t *testing.T) {
 			t.Fatalf("unexpected reportCalls: %+v", cp.reportCalls)
 		}
 	})
+}
+
+func TestRuntimeConfigTrustNarrowing(t *testing.T) {
+	base := t.TempDir()
+	jail := filepath.Join(base, "jail")
+	sub := filepath.Join(jail, "sub")
+	other := filepath.Join(base, "other")
+	_ = os.MkdirAll(sub, 0o755)
+	_ = os.MkdirAll(other, 0o755)
+
+	rt := newRuntimeConfig(filepath.Join(jail, "p0"), filepath.Join(jail, "d0"), []string{jail})
+
+	// Equal ceiling accepted.
+	rt.ApplyRemoteConfig(discardLogger(), &client.NodeConfig{
+		AllowedRootPrefixes: []string{jail},
+	})
+	_, _, got := rt.Snapshot()
+	if len(got) != 1 || got[0] != jail {
+		t.Fatalf("expected equal ceiling accepted, got %v", got)
+	}
+
+	// Widening rejected completely.
+	rt.ApplyRemoteConfig(discardLogger(), &client.NodeConfig{
+		AllowedRootPrefixes: []string{jail, other},
+	})
+	_, _, got = rt.Snapshot()
+	if len(got) != 1 || got[0] != jail {
+		t.Fatalf("expected widening rejected, got %v", got)
+	}
+
+	// Root or /etc rejected.
+	rt.ApplyRemoteConfig(discardLogger(), &client.NodeConfig{
+		AllowedRootPrefixes: []string{"/"},
+	})
+	rt.ApplyRemoteConfig(discardLogger(), &client.NodeConfig{
+		AllowedRootPrefixes: []string{"/etc"},
+	})
+	_, _, got = rt.Snapshot()
+	if len(got) != 1 || got[0] != jail {
+		t.Fatalf("expected root/etc rejected, got %v", got)
+	}
+
+	// Strict subset accepted + directory inside narrowed subset accepted, outside rejected.
+	rt.ApplyRemoteConfig(discardLogger(), &client.NodeConfig{
+		AllowedRootPrefixes: []string{sub},
+		ChromeProfileDir:    filepath.Join(sub, "prof"),
+		ChromeDownloadDir:   filepath.Join(jail, "outside-narrowed"),
+	})
+	prof, dl, got := rt.Snapshot()
+	if len(got) != 1 || got[0] != sub {
+		t.Fatalf("expected narrowed prefix %q, got %v", sub, got)
+	}
+	if prof != filepath.Join(sub, "prof") {
+		t.Fatalf("expected accepted profile dir under sub, got %q", prof)
+	}
+	if dl != filepath.Join(jail, "d0") {
+		t.Fatalf("expected rejected download dir outside narrowed prefix to keep %q, got %q", filepath.Join(jail, "d0"), dl)
+	}
+}
+
+func TestValidateTaskPathsRejectsOutOfBoundsWatchDir(t *testing.T) {
+	base := t.TempDir()
+	jail := filepath.Join(base, "jail")
+	outside := filepath.Join(base, "outside")
+	_ = os.MkdirAll(jail, 0o755)
+	_ = os.MkdirAll(outside, 0o755)
+
+	cfg := chrome.TaskConfig{
+		ProfileDir:      filepath.Join(jail, "profile"),
+		DownloadDir:     filepath.Join(jail, "download"),
+		AllowedPrefixes: []string{jail},
+	}
+
+	badSpec := json.RawMessage(`{"watch_dir":"` + outside + `","glob":"*.pdf"}`)
+	if _, _, _, err := validateTaskPaths(cfg, badSpec); err == nil {
+		t.Fatalf("expected out-of-bounds watch_dir to fail validation")
+	}
+
+	link := filepath.Join(jail, "escape")
+	if err := os.Symlink("/etc", link); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	symSpec := json.RawMessage(`{"watch_dir":"` + link + `","glob":"*"}`)
+	if _, _, _, err := validateTaskPaths(cfg, symSpec); err == nil {
+		t.Fatalf("expected symlink-escaping watch_dir to fail validation")
+	}
+
+	malformedSpec := json.RawMessage(`{"watch_dir":`)
+	if _, _, _, err := validateTaskPaths(cfg, malformedSpec); err == nil {
+		t.Fatalf("expected malformed completion_spec JSON to fail closed")
+	}
+
+	goodWatch := filepath.Join(jail, "download", "task1")
+	goodSpec := json.RawMessage(`{"watch_dir":"` + goodWatch + `","glob":"*.pdf"}`)
+	_, spec, hasSpec, err := validateTaskPaths(cfg, goodSpec)
+	if err != nil || !hasSpec || spec.WatchDir != goodWatch {
+		t.Fatalf("expected valid watch_dir, got err=%v hasSpec=%v spec=%+v", err, hasSpec, spec)
+	}
+}
+
+func TestPollOnceAppliesNodeConfigOnlyAfterFenceAdvance(t *testing.T) {
+	base := t.TempDir()
+	jail := filepath.Join(base, "jail")
+	sub := filepath.Join(jail, "sub")
+	_ = os.MkdirAll(sub, 0o755)
+
+	rt := newRuntimeConfig(filepath.Join(jail, "p0"), filepath.Join(jail, "d0"), []string{jail})
+	guard := fencing.NewGuard(10)
+
+	cp := &fakeCP{}
+	cp.renewFn = func(_ int) (*client.LeaseResponse, error) {
+		return &client.LeaseResponse{
+			Lease: client.Lease{FenceToken: 5},
+			NodeConfig: &client.NodeConfig{
+				AllowedRootPrefixes: []string{sub},
+			},
+		}, nil
+	}
+	r := newRunner(runnerConfig{
+		Logger: discardLogger(),
+		CP:     cp,
+		Guard:  guard,
+		Config: rt,
+	})
+	r.pollOnce(context.Background())
+	_, _, got := rt.Snapshot()
+	if len(got) != 1 || got[0] != jail {
+		t.Fatalf("stale lease response must not update runtimeConfig, got %v", got)
+	}
+
+	cp.renewFn = func(_ int) (*client.LeaseResponse, error) {
+		return &client.LeaseResponse{
+			Lease: client.Lease{FenceToken: 11},
+			NodeConfig: &client.NodeConfig{
+				AllowedRootPrefixes: []string{sub},
+			},
+		}, nil
+	}
+	r.pollOnce(context.Background())
+	_, _, got = rt.Snapshot()
+	if len(got) != 1 || got[0] != sub {
+		t.Fatalf("fresh lease response should narrow runtimeConfig to %q, got %v", sub, got)
+	}
 }

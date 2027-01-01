@@ -37,6 +37,12 @@ type workerLeaseRequest struct {
 	MaxClaim         *int   `json:"max_claim,omitempty"`
 }
 
+type workerLeaseResponse struct {
+	Lease      model.NodeLease   `json:"lease"`
+	Tasks      []model.FleetTask `json:"tasks"`
+	NodeConfig model.NodeConfig  `json:"node_config"`
+}
+
 func (s *Server) handleWorkerLease(w http.ResponseWriter, r *http.Request, a actor) {
 	nodeID := r.PathValue("id")
 	if a.ID != nodeID {
@@ -92,7 +98,7 @@ func (s *Server) handleWorkerLease(w http.ResponseWriter, r *http.Request, a act
 		holderID = nodeID
 	}
 
-	if _, err := s.store.UpsertNode(r.Context(), model.Node{
+	node, err := s.store.UpsertNode(r.Context(), model.Node{
 		ID:           nodeID,
 		Hostname:     hostname,
 		TailscaleTag: req.TailscaleTag,
@@ -101,7 +107,8 @@ func (s *Server) handleWorkerLease(w http.ResponseWriter, r *http.Request, a act
 		Width:        req.Width,
 		Height:       req.Height,
 		GroupName:    req.GroupName,
-	}); err != nil {
+	})
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "INTERNAL_ERROR", "message": err.Error()})
 		return
 	}
@@ -124,9 +131,22 @@ func (s *Server) handleWorkerLease(w http.ResponseWriter, r *http.Request, a act
 		}
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"lease": lease,
-		"tasks": claimed,
+	settings, err := s.store.GetSettings(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "INTERNAL_ERROR", "message": err.Error()})
+		return
+	}
+	prefixes := make([]string, len(settings.AllowedRootPrefixes))
+	copy(prefixes, settings.AllowedRootPrefixes)
+
+	writeJSON(w, http.StatusOK, workerLeaseResponse{
+		Lease: lease,
+		Tasks: claimed,
+		NodeConfig: model.NodeConfig{
+			ChromeProfileDir:    node.ChromeProfileDir,
+			ChromeDownloadDir:   node.ChromeDownloadDir,
+			AllowedRootPrefixes: prefixes,
+		},
 	})
 }
 

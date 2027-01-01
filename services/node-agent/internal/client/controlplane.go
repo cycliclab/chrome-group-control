@@ -89,10 +89,18 @@ type Task struct {
 	CompletionSpec json.RawMessage `json:"completion_spec"`
 }
 
+// NodeConfig carries server-managed directory overrides returned on lease renewal.
+type NodeConfig struct {
+	ChromeProfileDir    string   `json:"chrome_profile_dir"`
+	ChromeDownloadDir   string   `json:"chrome_download_dir"`
+	AllowedRootPrefixes []string `json:"allowed_root_prefixes"`
+}
+
 // LeaseResponse is returned by POST /api/v1/worker/nodes/{id}/lease.
 type LeaseResponse struct {
-	Lease Lease  `json:"lease"`
-	Tasks []Task `json:"tasks"`
+	Lease      Lease       `json:"lease"`
+	Tasks      []Task      `json:"tasks"`
+	NodeConfig *NodeConfig `json:"node_config,omitempty"`
 }
 
 // ArtifactGrant is returned by POST /api/v1/worker/tasks/{id}/artifact-grant.
