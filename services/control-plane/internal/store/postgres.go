@@ -602,3 +602,96 @@ FROM audit_logs ORDER BY id DESC LIMIT $1`
 	}
 	return out, rows.Err()
 }
+
+func (p *PostgresStore) CreateCanaryRollout(ctx context.Context, rollout model.CanaryRollout) (model.CanaryRollout, error) {
+	const q = `
+INSERT INTO canary_rollouts (
+	id, component, version, artifact_url, sha256, signature, rings_json,
+	current_ring, state, bake_window_sec, ring_started_at, rolled_back_at
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+ON CONFLICT (id) DO NOTHING
+RETURNING record_version, created_at, updated_at`
+	err := p.db.QueryRowContext(ctx, q,
+		rollout.ID, rollout.Component, rollout.Version, rollout.ArtifactURL,
+		rollout.SHA256Hex, rollout.Signature, []byte(rollout.RingsJSON),
+		rollout.CurrentRing, rollout.State, rollout.BakeWindowSec,
+		rollout.RingStartedAt, rollout.RolledBackAt,
+	).Scan(&rollout.RecordVersion, &rollout.CreatedAt, &rollout.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.CanaryRollout{}, ErrRolloutExists
+	}
+	if err != nil {
+		return model.CanaryRollout{}, err
+	}
+	return rollout, nil
+}
+
+func (p *PostgresStore) GetCanaryRollout(ctx context.Context, rolloutID string) (model.CanaryRollout, error) {
+	const q = `
+SELECT id, component, version, artifact_url, sha256, signature, rings_json,
+       current_ring, state, bake_window_sec, ring_started_at, rolled_back_at,
+       record_version, created_at, updated_at
+FROM canary_rollouts
+WHERE id = $1`
+	var r model.CanaryRollout
+	var ringsRaw []byte
+	var ringStarted, rolledBack sql.NullTime
+	err := p.db.QueryRowContext(ctx, q, rolloutID).Scan(
+		&r.ID, &r.Component, &r.Version, &r.ArtifactURL, &r.SHA256Hex, &r.Signature, &ringsRaw,
+		&r.CurrentRing, &r.State, &r.BakeWindowSec, &ringStarted, &rolledBack,
+		&r.RecordVersion, &r.CreatedAt, &r.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.CanaryRollout{}, ErrRolloutNotFound
+	}
+	if err != nil {
+		return model.CanaryRollout{}, err
+	}
+	r.RingsJSON = json.RawMessage(ringsRaw)
+	if ringStarted.Valid {
+		t := ringStarted.Time.UTC()
+		r.RingStartedAt = &t
+	}
+	if rolledBack.Valid {
+		t := rolledBack.Time.UTC()
+		r.RolledBackAt = &t
+	}
+	return r, nil
+}
+
+func (p *PostgresStore) UpdateCanaryRollout(ctx context.Context, rollout model.CanaryRollout, expectedVersion int64) (model.CanaryRollout, error) {
+	const q = `
+UPDATE canary_rollouts
+SET current_ring = $2,
+    state = $3,
+    ring_started_at = $4,
+    rolled_back_at = $5,
+    record_version = record_version + 1,
+    updated_at = NOW()
+WHERE id = $1 AND record_version = $6
+RETURNING record_version, created_at, updated_at`
+	err := p.db.QueryRowContext(ctx, q,
+		rollout.ID, rollout.CurrentRing, rollout.State,
+		rollout.RingStartedAt, rollout.RolledBackAt, expectedVersion,
+	).Scan(&rollout.RecordVersion, &rollout.CreatedAt, &rollout.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		var exists int
+		if checkErr := p.db.QueryRowContext(ctx, `SELECT 1 FROM canary_rollouts WHERE id = $1`, rollout.ID).Scan(&exists); errors.Is(checkErr, sql.ErrNoRows) {
+			return model.CanaryRollout{}, ErrRolloutNotFound
+		}
+		return model.CanaryRollout{}, ErrRolloutConflict
+	}
+	if err != nil {
+		return model.CanaryRollout{}, err
+	}
+	return rollout, nil
+}
+
+func (p *PostgresStore) CountCanaryRollouts(ctx context.Context) (int, error) {
+	var count int
+	if err := p.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM canary_rollouts`).Scan(&count); err != nil {
+		return 0, err
+	}
+	return count, nil
+}

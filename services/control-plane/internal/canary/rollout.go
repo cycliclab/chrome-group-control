@@ -239,3 +239,115 @@ func (c *Controller) promotedNodesLocked() []string {
 	}
 	return out
 }
+
+// Snapshot captures serializable state for persisting and restoring a Controller.
+type Snapshot struct {
+	ID            string
+	Manifest      ReleaseManifest
+	Rings         map[Ring][]string
+	CurrentRing   Ring
+	State         RolloutState
+	BakeWindow    time.Duration
+	RingStartedAt *time.Time
+	RolledBackAt  *time.Time
+}
+
+// Snapshot returns a concurrency-safe deep copy of the controller's current state.
+func (c *Controller) Snapshot() Snapshot {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	copiedRings := make(map[Ring][]string, 3)
+	for _, r := range []Ring{Ring0, Ring1, Ring2} {
+		nodes := c.rings[r]
+		cp := make([]string, len(nodes))
+		copy(cp, nodes)
+		copiedRings[r] = cp
+	}
+
+	manifestCopy := c.manifest
+	if c.manifest.Signature != nil {
+		sigCopy := make([]byte, len(c.manifest.Signature))
+		copy(sigCopy, c.manifest.Signature)
+		manifestCopy.Signature = sigCopy
+	}
+
+	var ringStarted *time.Time
+	if !c.ringStarted.IsZero() {
+		t := c.ringStarted.UTC()
+		ringStarted = &t
+	}
+	var rolledBack *time.Time
+	if !c.rolledBackAt.IsZero() {
+		t := c.rolledBackAt.UTC()
+		rolledBack = &t
+	}
+
+	return Snapshot{
+		ID:            c.id,
+		Manifest:      manifestCopy,
+		Rings:         copiedRings,
+		CurrentRing:   c.currentRing,
+		State:         c.state,
+		BakeWindow:    c.bakeWindow,
+		RingStartedAt: ringStarted,
+		RolledBackAt:  rolledBack,
+	}
+}
+
+// RestoreController reconstructs a Controller from a persisted Snapshot.
+func RestoreController(s Snapshot) (*Controller, error) {
+	if s.ID == "" {
+		return nil, errors.New("rollout id is required")
+	}
+	if s.CurrentRing < Ring0 || s.CurrentRing > Ring2 {
+		return nil, fmt.Errorf("invalid canary ring %d", s.CurrentRing)
+	}
+	switch s.State {
+	case StatePending, StateBaking, StateCompleted, StateRolledBack:
+	default:
+		return nil, fmt.Errorf("invalid rollout state %q", s.State)
+	}
+	if len(s.Rings[Ring0]) == 0 {
+		return nil, errors.New("ring 0 canary cohort must contain at least one node")
+	}
+	bakeWindow := s.BakeWindow
+	if bakeWindow <= 0 {
+		bakeWindow = 2 * time.Minute
+	}
+
+	copiedRings := make(map[Ring][]string, 3)
+	for _, r := range []Ring{Ring0, Ring1, Ring2} {
+		nodes := s.Rings[r]
+		cp := make([]string, len(nodes))
+		copy(cp, nodes)
+		copiedRings[r] = cp
+	}
+	manifestCopy := s.Manifest
+	if s.Manifest.Signature != nil {
+		sigCopy := make([]byte, len(s.Manifest.Signature))
+		copy(sigCopy, s.Manifest.Signature)
+		manifestCopy.Signature = sigCopy
+	}
+
+	var ringStarted time.Time
+	if s.RingStartedAt != nil {
+		ringStarted = s.RingStartedAt.UTC()
+	}
+	var rolledBack time.Time
+	if s.RolledBackAt != nil {
+		rolledBack = s.RolledBackAt.UTC()
+	}
+
+	return &Controller{
+		id:           s.ID,
+		manifest:     manifestCopy,
+		rings:        copiedRings,
+		currentRing:  s.CurrentRing,
+		state:        s.State,
+		bakeWindow:   bakeWindow,
+		ringStarted:  ringStarted,
+		rolledBackAt: rolledBack,
+		now:          time.Now,
+	}, nil
+}

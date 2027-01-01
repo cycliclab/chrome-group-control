@@ -29,6 +29,7 @@ type MemoryStore struct {
 	tasks       map[string]model.FleetTask
 	frames      map[string]model.NodeFrame
 	artifacts   map[string][]model.TaskArtifact
+	rollouts    map[string]model.CanaryRollout
 	settings    model.FleetSettings
 	auditLogs   []model.AuditLog
 	nextAuditID int64
@@ -42,6 +43,7 @@ func NewMemoryStore() *MemoryStore {
 		tasks:     make(map[string]model.FleetTask),
 		frames:    make(map[string]model.NodeFrame),
 		artifacts: make(map[string][]model.TaskArtifact),
+		rollouts:  make(map[string]model.CanaryRollout),
 		settings: model.FleetSettings{
 			ControllerLocalEnabled: true,
 			DefaultTaskTimeoutSec:  defaultTaskTimeoutSec,
@@ -606,4 +608,71 @@ func cloneTask(t model.FleetTask) model.FleetTask {
 		t.CompletionSpec = &cp
 	}
 	return t
+}
+
+func (m *MemoryStore) CreateCanaryRollout(_ context.Context, rollout model.CanaryRollout) (model.CanaryRollout, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if _, exists := m.rollouts[rollout.ID]; exists {
+		return model.CanaryRollout{}, ErrRolloutExists
+	}
+	now := time.Now().UTC()
+	rollout.RecordVersion = 1
+	rollout.CreatedAt = now
+	rollout.UpdatedAt = now
+	stored := cloneRollout(rollout)
+	m.rollouts[rollout.ID] = stored
+	return cloneRollout(stored), nil
+}
+
+func (m *MemoryStore) GetCanaryRollout(_ context.Context, rolloutID string) (model.CanaryRollout, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	rollout, ok := m.rollouts[rolloutID]
+	if !ok {
+		return model.CanaryRollout{}, ErrRolloutNotFound
+	}
+	return cloneRollout(rollout), nil
+}
+
+func (m *MemoryStore) UpdateCanaryRollout(_ context.Context, rollout model.CanaryRollout, expectedVersion int64) (model.CanaryRollout, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	cur, ok := m.rollouts[rollout.ID]
+	if !ok {
+		return model.CanaryRollout{}, ErrRolloutNotFound
+	}
+	if cur.RecordVersion != expectedVersion {
+		return model.CanaryRollout{}, ErrRolloutConflict
+	}
+	rollout.RecordVersion = cur.RecordVersion + 1
+	rollout.CreatedAt = cur.CreatedAt
+	rollout.UpdatedAt = time.Now().UTC()
+	stored := cloneRollout(rollout)
+	m.rollouts[rollout.ID] = stored
+	return cloneRollout(stored), nil
+}
+
+func (m *MemoryStore) CountCanaryRollouts(_ context.Context) (int, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	return len(m.rollouts), nil
+}
+
+func cloneRollout(r model.CanaryRollout) model.CanaryRollout {
+	r.Signature = cloneBytes(r.Signature)
+	r.RingsJSON = cloneRaw(r.RingsJSON)
+	if r.RingStartedAt != nil {
+		t := r.RingStartedAt.UTC()
+		r.RingStartedAt = &t
+	}
+	if r.RolledBackAt != nil {
+		t := r.RolledBackAt.UTC()
+		r.RolledBackAt = &t
+	}
+	return r
 }

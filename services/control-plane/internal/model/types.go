@@ -167,6 +167,25 @@ type AuditLog struct {
 	CreatedAt time.Time       `json:"created_at"`
 }
 
+// CanaryRollout stores persisted state for a signed Ring 0 -> 1 -> 2 binary rollout.
+type CanaryRollout struct {
+	ID            string          `json:"id"`
+	Component     string          `json:"component"`
+	Version       string          `json:"version"`
+	ArtifactURL   string          `json:"artifact_url"`
+	SHA256Hex     string          `json:"sha256"`
+	Signature     []byte          `json:"signature"`
+	RingsJSON     json.RawMessage `json:"rings_json"`
+	CurrentRing   int             `json:"current_ring"`
+	State         string          `json:"state"`
+	BakeWindowSec int             `json:"bake_window_sec"`
+	RingStartedAt *time.Time      `json:"ring_started_at,omitempty"`
+	RolledBackAt  *time.Time      `json:"rolled_back_at,omitempty"`
+	RecordVersion int64           `json:"record_version"`
+	CreatedAt     time.Time       `json:"created_at"`
+	UpdatedAt     time.Time       `json:"updated_at"`
+}
+
 var defaultAllowedRootPrefixes = []string{"/var/lib/cgc", "/home"}
 
 var sensitivePathPrefixes = []string{
