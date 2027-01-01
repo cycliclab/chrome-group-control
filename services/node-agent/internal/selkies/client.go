@@ -210,6 +210,101 @@ func toPixelCoord(norm float64, dim int) int {
 	return px
 }
 
+// MouseMove moves the pointer along a cubic Bezier path without clicking.
+func (c *Client) MouseMove(ctx context.Context, from, to Point, viewportW, viewportH int, steps int) error {
+	if viewportW <= 0 || viewportH <= 0 {
+		return ErrInvalidViewport
+	}
+	path := GenerateBezierPath(from, to, steps)
+	for _, pt := range path {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		x := toPixelCoord(pt.X, viewportW)
+		y := toPixelCoord(pt.Y, viewportH)
+		if err := c.ExecuteComputerUse(ctx, map[string]any{
+			"action": "mouse_move",
+			"x":      x,
+			"y":      y,
+		}); err != nil {
+			return fmt.Errorf("selkies: move step (%d,%d): %w", x, y, err)
+		}
+	}
+	return nil
+}
+
+// MouseDown presses a mouse button at normalized or pixel coordinates.
+func (c *Client) MouseDown(ctx context.Context, button string, pt Point, viewportW, viewportH int) error {
+	if viewportW <= 0 || viewportH <= 0 {
+		return ErrInvalidViewport
+	}
+	btn := strings.TrimSpace(button)
+	if btn == "" {
+		btn = "left"
+	}
+	return c.ExecuteComputerUse(ctx, map[string]any{
+		"action": "mouse_down",
+		"button": btn,
+		"x":      toPixelCoord(pt.X, viewportW),
+		"y":      toPixelCoord(pt.Y, viewportH),
+	})
+}
+
+// MouseUp releases a mouse button at normalized or pixel coordinates.
+func (c *Client) MouseUp(ctx context.Context, button string, pt Point, viewportW, viewportH int) error {
+	if viewportW <= 0 || viewportH <= 0 {
+		return ErrInvalidViewport
+	}
+	btn := strings.TrimSpace(button)
+	if btn == "" {
+		btn = "left"
+	}
+	return c.ExecuteComputerUse(ctx, map[string]any{
+		"action": "mouse_up",
+		"button": btn,
+		"x":      toPixelCoord(pt.X, viewportW),
+		"y":      toPixelCoord(pt.Y, viewportH),
+	})
+}
+
+// Scroll emits a mouse wheel scroll event at the target point.
+func (c *Client) Scroll(ctx context.Context, pt Point, viewportW, viewportH, deltaX, deltaY int) error {
+	if viewportW <= 0 || viewportH <= 0 {
+		return ErrInvalidViewport
+	}
+	return c.ExecuteComputerUse(ctx, map[string]any{
+		"action":  "scroll",
+		"x":       toPixelCoord(pt.X, viewportW),
+		"y":       toPixelCoord(pt.Y, viewportH),
+		"delta_x": deltaX,
+		"delta_y": deltaY,
+	})
+}
+
+// KeyDown presses a key/keysym.
+func (c *Client) KeyDown(ctx context.Context, key string) error {
+	return c.ExecuteComputerUse(ctx, map[string]any{
+		"action": "key_down",
+		"key":    strings.TrimSpace(key),
+	})
+}
+
+// KeyUp releases a key/keysym.
+func (c *Client) KeyUp(ctx context.Context, key string) error {
+	return c.ExecuteComputerUse(ctx, map[string]any{
+		"action": "key_up",
+		"key":    strings.TrimSpace(key),
+	})
+}
+
+// SendText types a text string via Selkies computer-use.
+func (c *Client) SendText(ctx context.Context, text string) error {
+	return c.ExecuteComputerUse(ctx, map[string]any{
+		"action": "type",
+		"text":   text,
+	})
+}
+
 // MoveAndClick moves the pointer along a cubic Bezier path and performs a left click.
 func (c *Client) MoveAndClick(ctx context.Context, from, to Point, viewportW, viewportH int, steps int) error {
 	if viewportW <= 0 || viewportH <= 0 {

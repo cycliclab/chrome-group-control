@@ -3,6 +3,7 @@ package deadman
 import (
 	"context"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -16,11 +17,28 @@ const (
 	MaxTimeout = 5 * time.Second
 )
 
-var allowedModifiers = map[string]struct{}{
-	"Control": {},
-	"Alt":     {},
-	"Shift":   {},
-	"Meta":    {},
+var modifierAliases = map[string]string{
+	"Control":   "Control",
+	"Control_L": "Control",
+	"Control_R": "Control",
+	"Alt":       "Alt",
+	"Alt_L":     "Alt",
+	"Alt_R":     "Alt",
+	"Shift":     "Shift",
+	"Shift_L":   "Shift",
+	"Shift_R":   "Shift",
+	"Meta":      "Meta",
+	"Meta_L":    "Meta",
+	"Meta_R":    "Meta",
+	"Super_L":   "Meta",
+	"Super_R":   "Meta",
+}
+
+// NormalizeModifier maps X11 keysym modifier aliases (e.g. Control_L, Super_L)
+// to canonical Watchdog modifier names.
+func NormalizeModifier(mod string) (string, bool) {
+	canon, ok := modifierAliases[strings.TrimSpace(mod)]
+	return canon, ok
 }
 
 var allowedButtons = map[string]struct{}{
@@ -75,25 +93,31 @@ func newWatchdog(releaseFn ReleaseFunc, timeout time.Duration) *Watchdog {
 	}
 }
 
-// PressModifier records a supported modifier key as held and arms/resets the timer.
+// PressModifier records a supported modifier key (or X11 keysym alias) as held
+// and arms/resets the timer.
 func (w *Watchdog) PressModifier(mod string) {
-	if _, ok := allowedModifiers[mod]; !ok {
+	canon, ok := NormalizeModifier(mod)
+	if !ok {
 		return
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	w.modifiers[mod] = struct{}{}
+	w.modifiers[canon] = struct{}{}
 	w.resetTimerLocked()
 }
 
-// ReleaseModifier clears a modifier key from the held ledger and stops the
-// timer if no inputs remain held.
+// ReleaseModifier clears a modifier key (or X11 keysym alias) from the held
+// ledger and stops the timer if no inputs remain held.
 func (w *Watchdog) ReleaseModifier(mod string) {
+	canon, ok := NormalizeModifier(mod)
+	if !ok {
+		return
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	delete(w.modifiers, mod)
+	delete(w.modifiers, canon)
 	if w.hasHeldLocked() {
 		w.resetTimerLocked()
 	} else {
