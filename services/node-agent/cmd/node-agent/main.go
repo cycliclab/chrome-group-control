@@ -377,6 +377,8 @@ func main() {
 				AllowedPrefixes: curPrefixes,
 				Width:           width,
 				Height:          height,
+				Display:         envOr("CGC_DISPLAY", os.Getenv("DISPLAY")),
+				XAuthority:      envOr("CGC_XAUTHORITY", os.Getenv("XAUTHORITY")),
 			})
 		},
 	})

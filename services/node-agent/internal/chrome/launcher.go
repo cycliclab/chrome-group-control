@@ -378,15 +378,62 @@ type Process interface {
 	Wait() error
 }
 
+// GroupProcess is optionally implemented by Process instances that support
+// signaling an entire POSIX process group (-pgid).
+type GroupProcess interface {
+	SignalGroup(sig syscall.Signal) error
+}
+
 // ProcessRunner abstracts launching a Chrome process for unit testing.
 type ProcessRunner interface {
 	Start(ctx context.Context, binary string, args []string) (Process, error)
 }
 
+// EnvProcessRunner is optionally implemented by ProcessRunner instances that
+// accept explicit environment variables (such as DISPLAY and XAUTHORITY).
+type EnvProcessRunner interface {
+	StartWithEnv(ctx context.Context, binary string, args, env []string) (Process, error)
+}
+
+func buildLaunchEnv(base []string, display, xauthority string) []string {
+	display = strings.TrimSpace(display)
+	if display == "" {
+		display = strings.TrimSpace(os.Getenv("DISPLAY"))
+	}
+	xauthority = strings.TrimSpace(xauthority)
+	if xauthority == "" {
+		xauthority = strings.TrimSpace(os.Getenv("XAUTHORITY"))
+	}
+
+	out := make([]string, 0, len(base)+2)
+	for _, kv := range base {
+		if display != "" && strings.HasPrefix(kv, "DISPLAY=") {
+			continue
+		}
+		if xauthority != "" && strings.HasPrefix(kv, "XAUTHORITY=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	if display != "" {
+		out = append(out, "DISPLAY="+display)
+	}
+	if xauthority != "" {
+		out = append(out, "XAUTHORITY="+xauthority)
+	}
+	return out
+}
+
 type execProcessRunner struct{}
 
-func (r *execProcessRunner) Start(_ context.Context, binary string, args []string) (Process, error) {
+func (r *execProcessRunner) Start(ctx context.Context, binary string, args []string) (Process, error) {
+	return r.StartWithEnv(ctx, binary, args, buildLaunchEnv(os.Environ(), "", ""))
+}
+
+func (r *execProcessRunner) StartWithEnv(_ context.Context, binary string, args, env []string) (Process, error) {
 	cmd := exec.Command(binary, args...)
+	cmd.Env = env
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
@@ -411,11 +458,32 @@ func (p *execProcess) Signal(sig os.Signal) error {
 	return p.cmd.Process.Signal(sig)
 }
 
+func (p *execProcess) SignalGroup(sig syscall.Signal) error {
+	pid := p.PID()
+	if pid <= 0 {
+		return os.ErrProcessDone
+	}
+	if err := syscall.Kill(-pid, sig); err != nil {
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	return nil
+}
+
 func (p *execProcess) Wait() error {
 	if p.cmd == nil {
 		return nil
 	}
 	return p.cmd.Wait()
+}
+
+func signalProcessGroup(proc Process, sig syscall.Signal) error {
+	if gp, ok := proc.(GroupProcess); ok {
+		return gp.SignalGroup(sig)
+	}
+	return proc.Signal(sig)
 }
 
 // TaskConfig defines the configuration for launching a task-scoped Chrome instance.
@@ -428,6 +496,8 @@ type TaskConfig struct {
 	Width           int
 	Height          int
 	StopTimeout     time.Duration
+	Display         string
+	XAuthority      string
 }
 
 type activeTask struct {
@@ -435,27 +505,40 @@ type activeTask struct {
 	profileDir  string
 	stopTimeout time.Duration
 	done        chan struct{}
+	stopping    bool
 	waitErr     error
 }
 
 // LifecycleManager manages task-scoped Chrome processes: zero processes run
-// while idle, each task starts on demand, and StopForTask terminates gracefully
-// with SIGTERM while preserving the user-data-dir on disk.
+// while idle, each task starts on demand, and StopForTask terminates the whole
+// process group (-pgid) with SIGTERM -> grace -> SIGKILL while preserving the
+// user-data-dir on disk.
 type LifecycleManager struct {
-	mu     sync.Mutex
-	runner ProcessRunner
-	tasks  map[string]*activeTask
+	mu          sync.Mutex
+	runner      ProcessRunner
+	stopTimeout time.Duration
+	tasks       map[string]*activeTask
 }
 
 // NewLifecycleManager returns a LifecycleManager using runner, or os/exec when
 // runner is nil.
 func NewLifecycleManager(runner ProcessRunner) *LifecycleManager {
+	return NewLifecycleManagerWithStopTimeout(runner, DefaultStopTimeout)
+}
+
+// NewLifecycleManagerWithStopTimeout returns a LifecycleManager with a custom
+// default SIGTERM grace window before escalating to SIGKILL.
+func NewLifecycleManagerWithStopTimeout(runner ProcessRunner, stopTimeout time.Duration) *LifecycleManager {
 	if runner == nil {
 		runner = &execProcessRunner{}
 	}
+	if stopTimeout <= 0 {
+		stopTimeout = DefaultStopTimeout
+	}
 	return &LifecycleManager{
-		runner: runner,
-		tasks:  make(map[string]*activeTask),
+		runner:      runner,
+		stopTimeout: stopTimeout,
+		tasks:       make(map[string]*activeTask),
 	}
 }
 
@@ -468,7 +551,8 @@ func (m *LifecycleManager) ActiveCount() int {
 }
 
 // StartForTask prepares the jailed profile preferences, builds and validates
-// pure Chrome launch flags, and starts a task-scoped Chrome process.
+// pure Chrome launch flags, and starts a task-scoped Chrome process in its own
+// process group.
 func (m *LifecycleManager) StartForTask(ctx context.Context, taskID string, cfg TaskConfig) error {
 	if taskID == "" {
 		return errors.New("task ID must not be empty")
@@ -501,10 +585,19 @@ func (m *LifecycleManager) StartForTask(ctx context.Context, taskID string, cfg 
 	}
 	stopTimeout := cfg.StopTimeout
 	if stopTimeout <= 0 {
+		stopTimeout = m.stopTimeout
+	}
+	if stopTimeout <= 0 {
 		stopTimeout = DefaultStopTimeout
 	}
 
-	proc, err := m.runner.Start(ctx, binary, args)
+	launchEnv := buildLaunchEnv(os.Environ(), cfg.Display, cfg.XAuthority)
+	var proc Process
+	if er, ok := m.runner.(EnvProcessRunner); ok {
+		proc, err = er.StartWithEnv(ctx, binary, args, launchEnv)
+	} else {
+		proc, err = m.runner.Start(ctx, binary, args)
+	}
 	if err != nil {
 		return fmt.Errorf("start chrome for task %s: %w", taskID, err)
 	}
@@ -519,7 +612,8 @@ func (m *LifecycleManager) StartForTask(ctx context.Context, taskID string, cfg 
 	m.mu.Lock()
 	if _, exists := m.tasks[taskID]; exists {
 		m.mu.Unlock()
-		_ = proc.Signal(syscall.SIGTERM)
+		_ = signalProcessGroup(proc, syscall.SIGTERM)
+		_ = signalProcessGroup(proc, syscall.SIGKILL)
 		_ = proc.Wait()
 		return fmt.Errorf("%w: %s", ErrTaskAlreadyRunning, taskID)
 	}
@@ -531,7 +625,7 @@ func (m *LifecycleManager) StartForTask(ctx context.Context, taskID string, cfg 
 		close(entry.done)
 
 		m.mu.Lock()
-		if current, ok := m.tasks[taskID]; ok && current == entry {
+		if current, ok := m.tasks[taskID]; ok && current == entry && !current.stopping {
 			delete(m.tasks, taskID)
 		}
 		m.mu.Unlock()
@@ -540,39 +634,65 @@ func (m *LifecycleManager) StartForTask(ctx context.Context, taskID string, cfg 
 	return nil
 }
 
-// StopForTask gracefully terminates the Chrome process for taskID via SIGTERM
-// while preserving its --user-data-dir on disk.
+// StopForTask terminates the Chrome process group (-pgid) for taskID via
+// SIGTERM -> grace -> SIGKILL, strictly waiting for process exit before
+// decrementing ActiveCount().
 func (m *LifecycleManager) StopForTask(ctx context.Context, taskID string) error {
-	m.mu.Lock()
-	entry, ok := m.tasks[taskID]
-	if ok {
-		delete(m.tasks, taskID)
-	}
-	m.mu.Unlock()
-
-	if !ok {
-		return fmt.Errorf("%w: %s", ErrTaskNotFound, taskID)
-	}
-
-	sigErr := entry.proc.Signal(syscall.SIGTERM)
-	if sigErr != nil && !errors.Is(sigErr, os.ErrProcessDone) {
-		return fmt.Errorf("signal SIGTERM for task %s: %w", taskID, sigErr)
-	}
-
 	if ctx == nil {
 		ctx = context.Background()
 	}
+
+	m.mu.Lock()
+	entry, ok := m.tasks[taskID]
+	if !ok {
+		m.mu.Unlock()
+		return fmt.Errorf("%w: %s", ErrTaskNotFound, taskID)
+	}
+	if entry.stopping {
+		m.mu.Unlock()
+		select {
+		case <-entry.done:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	entry.stopping = true
+	m.mu.Unlock()
+
+	cleanupEntry := func() {
+		m.mu.Lock()
+		if current, exists := m.tasks[taskID]; exists && current == entry {
+			delete(m.tasks, taskID)
+		}
+		m.mu.Unlock()
+	}
+
+	sigErr := signalProcessGroup(entry.proc, syscall.SIGTERM)
+	if sigErr != nil && !errors.Is(sigErr, os.ErrProcessDone) {
+		_ = signalProcessGroup(entry.proc, syscall.SIGKILL)
+		<-entry.done
+		cleanupEntry()
+		return fmt.Errorf("signal SIGTERM for task %s: %w", taskID, sigErr)
+	}
+
 	timer := time.NewTimer(entry.stopTimeout)
 	defer timer.Stop()
 
+	var retErr error
 	select {
 	case <-entry.done:
-		return nil
 	case <-ctx.Done():
-		return ctx.Err()
+		_ = signalProcessGroup(entry.proc, syscall.SIGKILL)
+		<-entry.done
+		retErr = ctx.Err()
 	case <-timer.C:
-		return fmt.Errorf("%w: %s", ErrStopTimeout, taskID)
+		_ = signalProcessGroup(entry.proc, syscall.SIGKILL)
+		<-entry.done
 	}
+
+	cleanupEntry()
+	return retErr
 }
 
 // StopAll gracefully terminates all active task-scoped Chrome processes.

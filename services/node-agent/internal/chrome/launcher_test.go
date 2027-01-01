@@ -1,10 +1,16 @@
 package chrome
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestValidateJailedPathRejectsUnsafeInputs(t *testing.T) {
@@ -108,5 +114,175 @@ func TestValidateJailedPathSymlinkProtection(t *testing.T) {
 	}
 	if _, err := ValidateJailedPath(filepath.Join(jail, "p"), []string{prefixLink}); err != nil {
 		t.Fatalf("expected symlinked prefix match to succeed, got %v", err)
+	}
+}
+
+func TestBuildLaunchEnvInjectsAndOverridesX11Vars(t *testing.T) {
+	base := []string{"PATH=/usr/bin", "DISPLAY=:0", "XAUTHORITY=/old/xauth"}
+	got := buildLaunchEnv(base, ":99", "/run/cgc-selkies/Xauthority")
+
+	var displays, xauths []string
+	for _, kv := range got {
+		if strings.HasPrefix(kv, "DISPLAY=") {
+			displays = append(displays, kv)
+		}
+		if strings.HasPrefix(kv, "XAUTHORITY=") {
+			xauths = append(xauths, kv)
+		}
+	}
+	if len(displays) != 1 || displays[0] != "DISPLAY=:99" {
+		t.Fatalf("expected single overridden DISPLAY=:99, got %v", displays)
+	}
+	if len(xauths) != 1 || xauths[0] != "XAUTHORITY=/run/cgc-selkies/Xauthority" {
+		t.Fatalf("expected single overridden XAUTHORITY, got %v", xauths)
+	}
+
+	t.Setenv("DISPLAY", ":42")
+	t.Setenv("XAUTHORITY", "/tmp/test.xauth")
+	gotFallback := buildLaunchEnv([]string{"PATH=/usr/bin"}, "", "")
+	var sawDisp, sawXauth bool
+	for _, kv := range gotFallback {
+		if kv == "DISPLAY=:42" {
+			sawDisp = true
+		}
+		if kv == "XAUTHORITY=/tmp/test.xauth" {
+			sawXauth = true
+		}
+	}
+	if !sawDisp || !sawXauth {
+		t.Fatalf("expected env fallback DISPLAY=:42 & XAUTHORITY=/tmp/test.xauth, got %v", gotFallback)
+	}
+}
+
+func TestStopForTaskKillsProcessGroupIgnoringSIGTERM(t *testing.T) {
+	root := t.TempDir()
+	profileDir := filepath.Join(root, "profile")
+	downloadDir := filepath.Join(root, "downloads")
+	parentPIDFile := filepath.Join(root, "parent.pid")
+	childPIDFile := filepath.Join(root, "child.pid")
+	scriptPath := filepath.Join(root, "stub-chrome.sh")
+
+	script := "#!/bin/sh\n" +
+		"trap '' TERM\n" +
+		"echo $$ > " + parentPIDFile + "\n" +
+		"sleep 30 &\n" +
+		"echo $! > " + childPIDFile + "\n" +
+		"wait\n"
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("write stub script: %v", err)
+	}
+
+	mgr := NewLifecycleManagerWithStopTimeout(nil, 150*time.Millisecond)
+	if err := mgr.StartForTask(context.Background(), "pgid-test", TaskConfig{
+		Binary:          scriptPath,
+		ProfileDir:      profileDir,
+		DownloadDir:     downloadDir,
+		AllowedPrefixes: []string{root},
+		Width:           800,
+		Height:          600,
+		Display:         ":99",
+		XAuthority:      "/tmp/xauth",
+	}); err != nil {
+		t.Fatalf("StartForTask: %v", err)
+	}
+
+	readPID := func(path string) int {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			raw, err := os.ReadFile(path)
+			if err == nil {
+				if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 0 {
+					return pid
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for PID file %s", path)
+		return 0
+	}
+
+	pgid := readPID(parentPIDFile)
+	childPID := readPID(childPIDFile)
+
+	if mgr.ActiveCount() != 1 {
+		t.Fatalf("expected ActiveCount == 1 while running, got %d", mgr.ActiveCount())
+	}
+	if err := syscall.Kill(-pgid, 0); err != nil {
+		t.Fatalf("expected process group %d to be alive before StopForTask: %v", pgid, err)
+	}
+
+	start := time.Now()
+	if err := mgr.StopForTask(context.Background(), "pgid-test"); err != nil {
+		t.Fatalf("StopForTask: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed < 120*time.Millisecond {
+		t.Fatalf("expected SIGTERM grace period (~150ms) before SIGKILL, elapsed=%v", elapsed)
+	}
+
+	if mgr.ActiveCount() != 0 {
+		t.Fatalf("expected ActiveCount == 0 after StopForTask, got %d", mgr.ActiveCount())
+	}
+
+	// Verify leader was reaped (ESRCH) and child sleep process was killed (ESRCH or container-PID1 zombie 'Z').
+	isDeadOrZombie := func(pid int) bool {
+		if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+			return true
+		}
+		raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+		if err != nil {
+			return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
+		}
+		if idx := strings.LastIndexByte(string(raw), ')'); idx >= 0 && idx+2 < len(raw) {
+			return raw[idx+2] == 'Z'
+		}
+		return false
+	}
+
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		if errors.Is(syscall.Kill(pgid, 0), syscall.ESRCH) && isDeadOrZombie(childPID) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := syscall.Kill(pgid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("expected ESRCH for group leader PID %d, got %v", pgid, err)
+	}
+	if !isDeadOrZombie(childPID) {
+		t.Fatalf("expected child PID %d in process group -%d to be killed (ESRCH or Z)", childPID, pgid)
+	}
+}
+
+func TestStopForTaskConcurrentSafe(t *testing.T) {
+	root := t.TempDir()
+	scriptPath := filepath.Join(root, "stub-sleep.sh")
+	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\nsleep 30\n"), 0o755); err != nil {
+		t.Fatalf("write stub script: %v", err)
+	}
+
+	mgr := NewLifecycleManagerWithStopTimeout(nil, 100*time.Millisecond)
+	if err := mgr.StartForTask(context.Background(), "pgid-conc", TaskConfig{
+		Binary:          scriptPath,
+		ProfileDir:      filepath.Join(root, "p"),
+		DownloadDir:     filepath.Join(root, "d"),
+		AllowedPrefixes: []string{root},
+		Width:           800,
+		Height:          600,
+	}); err != nil {
+		t.Fatalf("StartForTask: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = mgr.StopForTask(context.Background(), "pgid-conc")
+		}()
+	}
+	wg.Wait()
+	if mgr.ActiveCount() != 0 {
+		t.Fatalf("expected ActiveCount == 0 after concurrent StopForTask, got %d", mgr.ActiveCount())
 	}
 }
