@@ -139,3 +139,15 @@ jobs:
           ROLLED_COUNT=$(psql -h 127.0.0.1 -U cgc -d cgc_test -tAc "SELECT count(*) FROM canary_rollouts WHERE id = 'ci-rollout-1' AND state = 'rolled_back' AND record_version = 2;")
           echo "canary_rollouts verified count: ${ROLLED_COUNT}"
           test "${ROLLED_COUNT}" = "1"
+
+      - name: Setup Go 1.24 for live PostgreSQL 16 integration tests
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: services/control-plane/go.sum
+
+      - name: Run PostgresStore live integration tests via pgx/v5
+        working-directory: services/control-plane
+        env:
+          CGC_TEST_DATABASE_URL: postgres://cgc:cgc_test_password@127.0.0.1:5432/cgc_test?sslmode=disable
+        run: go test -race -v ./internal/store/... -run TestPostgresStoreIntegration
