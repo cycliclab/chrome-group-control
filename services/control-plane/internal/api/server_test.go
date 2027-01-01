@@ -1123,3 +1123,73 @@ func TestLeaseMaxClaimZeroBackpressure(t *testing.T) {
 		t.Fatalf("expected 2 claimed tasks when max_claim=2, got status=%d tasks=%d", r2.StatusCode, len(b2.Tasks))
 	}
 }
+
+// 16. S2: Worker lease renewal returns effective node_config (profile/download dirs + allowed_root_prefixes).
+func TestWorkerLeaseReturnsNodeConfig(t *testing.T) {
+	h := newHarness(t)
+
+	// Initial lease returns default allowed_root_prefixes and empty dir keys present in JSON.
+	resp1 := h.doReq(t, http.MethodPost, "/api/v1/worker/nodes/node-cfg-1/lease", map[string]any{
+		"hostname": "node-cfg-1",
+	}, workerHeaders("node-cfg-1"))
+	if resp1.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp1.Body)
+		resp1.Body.Close()
+		t.Fatalf("expected 200 on initial lease, got %d: %s", resp1.StatusCode, string(raw))
+	}
+	var body1 struct {
+		NodeConfig map[string]any `json:"node_config"`
+	}
+	if err := json.NewDecoder(resp1.Body).Decode(&body1); err != nil {
+		resp1.Body.Close()
+		t.Fatalf("decode lease 1: %v", err)
+	}
+	resp1.Body.Close()
+	if _, ok := body1.NodeConfig["chrome_profile_dir"]; !ok {
+		t.Fatalf("expected chrome_profile_dir key in node_config, got %+v", body1.NodeConfig)
+	}
+	if _, ok := body1.NodeConfig["chrome_download_dir"]; !ok {
+		t.Fatalf("expected chrome_download_dir key in node_config, got %+v", body1.NodeConfig)
+	}
+
+	// Update fleet settings and node directories.
+	sResp := h.doReq(t, http.MethodPut, "/api/v1/settings", model.FleetSettings{
+		DefaultTaskTimeoutSec: 90,
+		AllowedRootPrefixes:   []string{"/var/lib/cgc", "/srv/cgc"},
+	}, operatorHeaders())
+	sResp.Body.Close()
+	if sResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on PUT /api/v1/settings, got %d", sResp.StatusCode)
+	}
+
+	cResp := h.doReq(t, http.MethodPut, "/api/v1/nodes/node-cfg-1/config", map[string]any{
+		"chrome_profile_dir":  "/srv/cgc/profile-1",
+		"chrome_download_dir": "/srv/cgc/dl-1",
+	}, operatorHeaders())
+	cResp.Body.Close()
+	if cResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on PUT /api/v1/nodes/node-cfg-1/config, got %d", cResp.StatusCode)
+	}
+
+	// Renew lease and verify updated node_config is returned.
+	resp2 := h.doReq(t, http.MethodPost, "/api/v1/worker/nodes/node-cfg-1/lease", map[string]any{
+		"hostname": "node-cfg-1",
+	}, workerHeaders("node-cfg-1"))
+	var body2 struct {
+		NodeConfig model.NodeConfig `json:"node_config"`
+	}
+	if err := json.NewDecoder(resp2.Body).Decode(&body2); err != nil {
+		resp2.Body.Close()
+		t.Fatalf("decode lease 2: %v", err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on renewed lease, got %d", resp2.StatusCode)
+	}
+	if body2.NodeConfig.ChromeProfileDir != "/srv/cgc/profile-1" || body2.NodeConfig.ChromeDownloadDir != "/srv/cgc/dl-1" {
+		t.Fatalf("unexpected dirs in node_config: %+v", body2.NodeConfig)
+	}
+	if len(body2.NodeConfig.AllowedRootPrefixes) != 2 || body2.NodeConfig.AllowedRootPrefixes[0] != "/var/lib/cgc" || body2.NodeConfig.AllowedRootPrefixes[1] != "/srv/cgc" {
+		t.Fatalf("unexpected allowed_root_prefixes in node_config: %+v", body2.NodeConfig.AllowedRootPrefixes)
+	}
+}

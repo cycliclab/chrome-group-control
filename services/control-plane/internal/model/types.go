@@ -97,6 +97,13 @@ type Node struct {
 	UpdatedAt         time.Time `json:"updated_at"`
 }
 
+// NodeConfig carries the effective path-jail configuration pushed to a worker node on lease renewal.
+type NodeConfig struct {
+	ChromeProfileDir    string   `json:"chrome_profile_dir"`
+	ChromeDownloadDir   string   `json:"chrome_download_dir"`
+	AllowedRootPrefixes []string `json:"allowed_root_prefixes"`
+}
+
 // NodeConfigUpdate carries optional mutable per-node configuration fields.
 type NodeConfigUpdate struct {
 	ChromeProfileDir  *string `json:"chrome_profile_dir,omitempty"`
@@ -202,6 +209,36 @@ var sensitivePathPrefixes = []string{
 	"/.ssh",
 }
 
+func validateAllowedRootPrefix(rawPrefix string) (string, error) {
+	if strings.TrimSpace(rawPrefix) == "" {
+		return "", errors.New("allowed_root_prefixes must not contain empty entries")
+	}
+	if strings.ContainsRune(rawPrefix, 0) {
+		return "", errors.New("allowed_root_prefixes must not contain null bytes")
+	}
+	if !strings.HasPrefix(rawPrefix, "/") {
+		return "", fmt.Errorf("allowed root prefix %q must be absolute", rawPrefix)
+	}
+	for _, seg := range strings.Split(rawPrefix, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("allowed root prefix %q must not contain traversal segments", rawPrefix)
+		}
+		if seg == ".ssh" {
+			return "", fmt.Errorf("allowed root prefix %q must not reference .ssh directory", rawPrefix)
+		}
+	}
+	cleaned := path.Clean(rawPrefix)
+	if cleaned == "/" {
+		return "", errors.New("allowed_root_prefixes must not contain root directory /")
+	}
+	for _, sensitive := range sensitivePathPrefixes {
+		if isWithinPrefix(cleaned, sensitive) {
+			return "", fmt.Errorf("allowed root prefix %q targets sensitive directory %q", cleaned, sensitive)
+		}
+	}
+	return cleaned, nil
+}
+
 // ValidateFleetSettings enforces bounded timeouts and non-root, non-sensitive
 // allowed_root_prefixes for global fleet settings.
 func ValidateFleetSettings(s FleetSettings) error {
@@ -212,31 +249,8 @@ func ValidateFleetSettings(s FleetSettings) error {
 		return errors.New("allowed_root_prefixes must not be empty")
 	}
 	for _, rawPrefix := range s.AllowedRootPrefixes {
-		if strings.TrimSpace(rawPrefix) == "" {
-			return errors.New("allowed_root_prefixes must not contain empty entries")
-		}
-		if strings.ContainsRune(rawPrefix, 0) {
-			return errors.New("allowed_root_prefixes must not contain null bytes")
-		}
-		if !strings.HasPrefix(rawPrefix, "/") {
-			return fmt.Errorf("allowed root prefix %q must be absolute", rawPrefix)
-		}
-		for _, seg := range strings.Split(rawPrefix, "/") {
-			if seg == ".." {
-				return fmt.Errorf("allowed root prefix %q must not contain traversal segments", rawPrefix)
-			}
-			if seg == ".ssh" {
-				return fmt.Errorf("allowed root prefix %q must not reference .ssh directory", rawPrefix)
-			}
-		}
-		cleaned := path.Clean(rawPrefix)
-		if cleaned == "/" {
-			return errors.New("allowed_root_prefixes must not contain root directory /")
-		}
-		for _, sensitive := range sensitivePathPrefixes {
-			if isWithinPrefix(cleaned, sensitive) {
-				return fmt.Errorf("allowed root prefix %q targets sensitive directory %q", cleaned, sensitive)
-			}
+		if _, err := validateAllowedRootPrefix(rawPrefix); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -244,7 +258,7 @@ func ValidateFleetSettings(s FleetSettings) error {
 
 // ValidateJailedPath ensures rawPath is a clean absolute POSIX path without
 // traversal segments, null bytes, or sensitive system directories, and that it
-// resides under at least one prefix in allowedPrefixes.
+// resides under at least one validated prefix in allowedPrefixes.
 func ValidateJailedPath(rawPath string, allowedPrefixes []string) (string, error) {
 	if strings.TrimSpace(rawPath) == "" {
 		return "", errors.New("path must not be empty")
@@ -266,6 +280,9 @@ func ValidateJailedPath(rawPath string, allowedPrefixes []string) (string, error
 	}
 
 	cleaned := path.Clean(rawPath)
+	if cleaned == "/" {
+		return "", errors.New("path must not be root directory /")
+	}
 	for _, sensitive := range sensitivePathPrefixes {
 		if isWithinPrefix(cleaned, sensitive) {
 			return "", fmt.Errorf("path %q targets sensitive directory %q", cleaned, sensitive)
@@ -277,20 +294,20 @@ func ValidateJailedPath(rawPath string, allowedPrefixes []string) (string, error
 		prefixes = defaultAllowedRootPrefixes
 	}
 
+	matched := false
 	for _, rawPrefix := range prefixes {
-		if strings.TrimSpace(rawPrefix) == "" || strings.ContainsRune(rawPrefix, 0) || !strings.HasPrefix(rawPrefix, "/") {
-			continue
-		}
-		cleanPrefix := path.Clean(rawPrefix)
-		if cleanPrefix == "/" {
-			continue
+		cleanPrefix, err := validateAllowedRootPrefix(rawPrefix)
+		if err != nil {
+			return "", err
 		}
 		if isWithinPrefix(cleaned, cleanPrefix) {
-			return cleaned, nil
+			matched = true
 		}
 	}
-
-	return "", fmt.Errorf("path %q is outside allowed root prefixes", cleaned)
+	if !matched {
+		return "", fmt.Errorf("path %q is outside allowed root prefixes", cleaned)
+	}
+	return cleaned, nil
 }
 
 func isWithinPrefix(cleanedPath, cleanPrefix string) bool {
