@@ -108,9 +108,10 @@ func TestMonotonicTransitionsAndStaleFenceToken(t *testing.T) {
 	ch, unreg := h.hub.Register("node-1")
 	defer unreg()
 
-	// Renew lease #1 -> fence_token >= 1
+	// Renew lease #1 from initial agent process holder -> fence_token >= 1
 	resp := h.doReq(t, http.MethodPost, "/api/v1/worker/nodes/node-1/lease", map[string]any{
 		"hostname":           "chrome-1",
+		"holder_id":          "node-1-proc-1",
 		"lease_duration_sec": 30,
 	}, workerHeaders("node-1"))
 	defer resp.Body.Close()
@@ -123,9 +124,10 @@ func TestMonotonicTransitionsAndStaleFenceToken(t *testing.T) {
 	_ = json.NewDecoder(resp.Body).Decode(&leaseResp)
 	staleFence := leaseResp.Lease.FenceToken
 
-	// Renew lease #2 to advance fence_token monotonically.
+	// Renew lease #2 from restarted agent process holder -> monotonically advances fence_token.
 	resp2 := h.doReq(t, http.MethodPost, "/api/v1/worker/nodes/node-1/lease", map[string]any{
 		"hostname":           "chrome-1",
+		"holder_id":          "node-1-proc-2",
 		"lease_duration_sec": 30,
 	}, workerHeaders("node-1"))
 	defer resp2.Body.Close()
