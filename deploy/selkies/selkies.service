@@ -1,0 +1,71 @@
+[Unit]
+Description=Selkies v2.3.1 Headless Display Server (Loopback Only)
+Documentation=https://github.com/cycliclab/chrome-group-control
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cgc-selkies
+Group=cgc-selkies
+
+# Secrets and runtime backend selection (master token, display backend).
+EnvironmentFile=/etc/cgc/selkies.env
+
+# Enforce strict loopback binding even if the env file omits or overrides it.
+Environment=SELKIES_BIND_ADDR=127.0.0.1
+Environment=SELKIES_WEBRTC_ENABLE=false
+Environment=SELKIES_EXTERNAL_LISTENER=false
+Environment=SELKIES_INPUT_BACKEND=native
+
+# Single MPL-2.0 Rust binary hosting headless X11 (Xvfb) or Wayland (Smithay).
+# Zero ydotool daemon dependency; auth via master token in EnvironmentFile.
+ExecStart=/opt/cgc/selkies/v2.3.1/selkies \
+  --bind-addr=127.0.0.1 \
+  --port=${SELKIES_PORT} \
+  --display-backend=${SELKIES_DISPLAY_BACKEND} \
+  --display=${SELKIES_DISPLAY} \
+  --width=${SELKIES_WIDTH} \
+  --height=${SELKIES_HEIGHT} \
+  --auth-mode=master-token
+
+Restart=always
+RestartSec=5s
+KillMode=mixed
+TimeoutStopSec=30
+
+RuntimeDirectory=cgc-selkies
+RuntimeDirectoryMode=0700
+StateDirectory=cgc-selkies
+StateDirectoryMode=0700
+
+# Hardening directives.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+# Restrict networking strictly to Unix domain sockets and IPv4 loopback.
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32
+
+LimitNOFILE=65536
+TasksMax=512
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=cgc-selkies
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,54 @@
+[Unit]
+Description=Chrome Group Control Node Agent
+Documentation=https://github.com/cycliclab/chrome-group-control
+After=network-online.target selkies.service
+Wants=network-online.target selkies.service
+
+[Service]
+Type=simple
+User=cgc-agent
+Group=cgc-agent
+
+EnvironmentFile=/etc/cgc/node-agent.env
+
+# A/B slot symlink layout decoupled from persistent browser profile state in /var/lib/cgc/profiles.
+WorkingDirectory=/opt/cgc/releases/current
+ExecStart=/opt/cgc/releases/current/cgc-node-agent
+
+Restart=always
+RestartSec=5s
+KillMode=mixed
+TimeoutStopSec=30
+
+RuntimeDirectory=cgc-node-agent
+RuntimeDirectoryMode=0750
+StateDirectory=cgc
+StateDirectoryMode=0750
+
+# Hardening directives.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/cgc
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0027
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+LimitNOFILE=65536
+TasksMax=1024
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=cgc-node-agent
+
+[Install]
+WantedBy=multi-user.target
