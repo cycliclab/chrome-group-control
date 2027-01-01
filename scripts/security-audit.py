@@ -38,10 +38,15 @@ def audit_headscale_grants() -> list[str]:
 
 def audit_worker_mtls_rbac() -> list[str]:
     errors: list[str] = []
-    server_go = (REPO_ROOT / "services/control-plane/internal/api/server.go").read_text(encoding="utf-8")
+    api_dir = REPO_ROOT / "services/control-plane/internal/api"
+    combined = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in sorted(api_dir.glob("*.go"))
+        if not p.name.endswith("_test.go")
+    )
     for token in ("requireOperator", "requireWorker", "PERMISSION_DENIED", "a.ID != nodeID"):
-        if token not in server_go:
-            errors.append(f"Control Plane server.go missing RBAC guard {token!r}")
+        if token not in combined:
+            errors.append(f"Control Plane internal/api missing RBAC guard {token!r}")
     return errors
 
 
