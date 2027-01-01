@@ -106,6 +106,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/settings", s.requireOperator(s.handleGetSettings))
 	s.mux.HandleFunc("PUT /api/v1/settings", s.requireOperator(s.handleUpdateSettings))
 	s.mux.HandleFunc("POST /api/v1/tasks", s.requireOperator(s.handleCreateTasks))
+	s.mux.HandleFunc("GET /api/v1/tasks", s.requireOperator(s.handleListTasks))
 	s.mux.HandleFunc("GET /api/v1/tasks/{id}", s.requireOperator(s.handleGetTask))
 	s.mux.HandleFunc("GET /api/v1/tasks/{id}/artifacts/{filename}", s.requireOperator(s.handleDownloadTaskArtifact))
 	s.mux.HandleFunc("POST /api/v1/canary/rollouts", s.requireOperator(s.handleCreateCanaryRollout))

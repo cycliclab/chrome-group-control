@@ -384,13 +384,25 @@ func TestFiftyNodeBackpressureIsolation(t *testing.T) {
 // 5. Controller-Local dual-role execution participation and toggle via settings.
 func TestControllerLocalDualRole(t *testing.T) {
 	h := newHarness(t)
+	_, err := h.store.UpsertNode(context.Background(), model.Node{
+		ID:       "controller-local-1",
+		Hostname: "controller-host",
+		Role:     model.NodeRoleControllerLocal,
+		Status:   model.NodeStatusOnline,
+	})
+	if err != nil {
+		t.Fatalf("seed controller-local node: %v", err)
+	}
 	resp := h.doReq(t, http.MethodPost, "/api/v1/worker/nodes/controller-local-1/lease", map[string]any{
 		"hostname": "controller-host",
-		"role":     model.NodeRoleControllerLocal,
 	}, workerHeaders("controller-local-1"))
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 lease for controller-local, got %d", resp.StatusCode)
+	}
+	persisted, err := h.store.GetNode(context.Background(), "controller-local-1")
+	if err != nil || persisted.Role != model.NodeRoleControllerLocal {
+		t.Fatalf("expected lease renewal to preserve controller-local role, got %+v err=%v", persisted, err)
 	}
 
 	// Enabled by default -> task accepted.
@@ -802,5 +814,312 @@ func TestFleetSettingsValidationAndAuditCasing(t *testing.T) {
 		if entry.Decision != "ALLOWED" && entry.Decision != "DENIED" {
 			t.Fatalf("audit entry %d (%s) has non-canonical decision %q", entry.ID, entry.Action, entry.Decision)
 		}
+	}
+}
+
+// 13. S1: Worker role escalation is rejected (403 + DENIED audit) and UpsertNode preserves directories & role.
+func TestWorkerRoleEscalationRejectedAndUpsertPreservesNodeDirs(t *testing.T) {
+	h := newHarness(t)
+	_, err := h.store.UpsertNode(context.Background(), model.Node{
+		ID:                "worker-esc",
+		Hostname:          "worker-esc",
+		Role:              model.NodeRoleWorker,
+		Status:            model.NodeStatusOnline,
+		ChromeProfileDir:  "/var/lib/cgc/profiles/worker-esc",
+		ChromeDownloadDir: "/var/lib/cgc/downloads/worker-esc",
+	})
+	if err != nil {
+		t.Fatalf("seed worker-esc: %v", err)
+	}
+
+	// Attempt privilege escalation to controller-local via lease request.
+	escResp := h.doReq(t, http.MethodPost, "/api/v1/worker/nodes/worker-esc/lease", map[string]any{
+		"hostname": "worker-esc",
+		"role":     model.NodeRoleControllerLocal,
+	}, workerHeaders("worker-esc"))
+	var escErr struct {
+		Error string `json:"error"`
+	}
+	_ = json.NewDecoder(escResp.Body).Decode(&escErr)
+	escResp.Body.Close()
+	if escResp.StatusCode != http.StatusForbidden || escErr.Error != "PERMISSION_DENIED" {
+		t.Fatalf("expected 403 PERMISSION_DENIED on role escalation, got %d %+v", escResp.StatusCode, escErr)
+	}
+
+	// Legitimate lease renewal must preserve existing chrome_profile_dir and chrome_download_dir.
+	okResp := h.doReq(t, http.MethodPost, "/api/v1/worker/nodes/worker-esc/lease", map[string]any{
+		"hostname": "worker-esc",
+		"role":     model.NodeRoleWorker,
+	}, workerHeaders("worker-esc"))
+	okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for normal worker lease, got %d", okResp.StatusCode)
+	}
+	node, err := h.store.GetNode(context.Background(), "worker-esc")
+	if err != nil {
+		t.Fatalf("get node: %v", err)
+	}
+	if node.ChromeProfileDir != "/var/lib/cgc/profiles/worker-esc" || node.ChromeDownloadDir != "/var/lib/cgc/downloads/worker-esc" {
+		t.Fatalf("expected UpsertNode to preserve node dirs, got profile=%q download=%q", node.ChromeProfileDir, node.ChromeDownloadDir)
+	}
+
+	logs, _ := h.store.ListAuditLogs(context.Background(), 20)
+	foundDenied := false
+	for _, l := range logs {
+		if l.Action == "worker_renew_lease" && l.TargetID == "worker-esc" && l.Decision == "DENIED" {
+			foundDenied = true
+			break
+		}
+	}
+	if !foundDenied {
+		t.Fatalf("expected DENIED audit log for worker role escalation")
+	}
+}
+
+// 14. S1: Dual-table strict equality fencing rejects both forged high and stale low tokens with 409.
+func TestDualTableStrictFencingRejectsForgedHighAndStaleTokens(t *testing.T) {
+	h := newHarness(t)
+
+	// Lease #1
+	l1 := h.doReq(t, http.MethodPost, "/api/v1/worker/nodes/fence-node/lease", map[string]any{
+		"hostname":  "fence-node",
+		"holder_id": "holder-1",
+	}, workerHeaders("fence-node"))
+	var lr1 struct {
+		Lease model.NodeLease `json:"lease"`
+	}
+	_ = json.NewDecoder(l1.Body).Decode(&lr1)
+	l1.Body.Close()
+
+	// Create and claim task at fence1.
+	cr := h.doReq(t, http.MethodPost, "/api/v1/tasks", map[string]any{
+		"node_ids": []string{"fence-node"},
+		"action":   map[string]any{"type": "click"},
+	}, operatorHeaders())
+	cr.Body.Close()
+
+	claim := h.doReq(t, http.MethodPost, "/api/v1/worker/nodes/fence-node/lease", map[string]any{
+		"hostname":  "fence-node",
+		"holder_id": "holder-1",
+	}, workerHeaders("fence-node"))
+	var cb struct {
+		Lease model.NodeLease   `json:"lease"`
+		Tasks []model.FleetTask `json:"tasks"`
+	}
+	_ = json.NewDecoder(claim.Body).Decode(&cb)
+	claim.Body.Close()
+	if len(cb.Tasks) != 1 {
+		t.Fatalf("expected 1 claimed task, got %d", len(cb.Tasks))
+	}
+	taskID := cb.Tasks[0].ID
+	curFence := cb.Lease.FenceToken
+
+	// Forged high fence_token (curFence + 999) MUST return 409 on progress, result, and artifact-grant.
+	for _, tc := range []struct {
+		name string
+		path string
+		body map[string]any
+	}{
+		{"progress forged high", "/api/v1/worker/tasks/" + taskID + "/progress", map[string]any{"fence_token": curFence + 999, "state": model.TaskRunning}},
+		{"result forged high", "/api/v1/worker/tasks/" + taskID + "/result", map[string]any{"fence_token": curFence + 999, "state": model.TaskCompleted}},
+		{"artifact-grant forged high", "/api/v1/worker/tasks/" + taskID + "/artifact-grant", map[string]any{"fence_token": curFence + 999, "filename": "out.bin"}},
+		{"artifact-grant stale low", "/api/v1/worker/tasks/" + taskID + "/artifact-grant", map[string]any{"fence_token": curFence - 1, "filename": "out.bin"}},
+	} {
+		r := h.doReq(t, http.MethodPost, tc.path, tc.body, workerHeaders("fence-node"))
+		r.Body.Close()
+		if r.StatusCode != http.StatusConflict {
+			t.Fatalf("%s: expected 409 STALE_FENCE_TOKEN, got %d", tc.name, r.StatusCode)
+		}
+	}
+
+	// Obtain valid artifact grant at curFence, then advance node lease (holder-2) before uploading -> upload MUST return 409.
+	grantResp := h.doReq(t, http.MethodPost, "/api/v1/worker/tasks/"+taskID+"/artifact-grant", map[string]any{
+		"fence_token": curFence,
+		"filename":    "stale-upload.bin",
+	}, workerHeaders("fence-node"))
+	var grant struct {
+		UploadURL string `json:"upload_url"`
+	}
+	_ = json.NewDecoder(grantResp.Body).Decode(&grant)
+	grantResp.Body.Close()
+	if grantResp.StatusCode != http.StatusOK || grant.UploadURL == "" {
+		t.Fatalf("expected valid grant at curFence, got %d", grantResp.StatusCode)
+	}
+
+	// New holder advances node.fence_token -> old grant URL must now fail with 409 on upload.
+	l2 := h.doReq(t, http.MethodPost, "/api/v1/worker/nodes/fence-node/lease", map[string]any{
+		"hostname":  "fence-node",
+		"holder_id": "holder-2",
+	}, workerHeaders("fence-node"))
+	l2.Body.Close()
+
+	putHdrs := workerHeaders("fence-node")
+	putHdrs["Content-Type"] = "application/octet-stream"
+	upResp := h.doReq(t, http.MethodPut, grant.UploadURL, []byte("payload"), putHdrs)
+	upResp.Body.Close()
+	if upResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 STALE_FENCE_TOKEN on artifact upload after lease advance, got %d", upResp.StatusCode)
+	}
+}
+
+// 15. S1: GET /api/v1/tasks cursor pagination + filters + invalid query 400 + MCP update_node_config audit.
+func TestListTasksCursorPaginationAndMCPConfigAudit(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	_, _ = h.store.UpsertNode(ctx, model.Node{ID: "n-list-1", Hostname: "n1", Role: model.NodeRoleWorker, Status: model.NodeStatusOnline})
+	_, _ = h.store.UpsertNode(ctx, model.Node{ID: "n-list-2", Hostname: "n2", Role: model.NodeRoleWorker, Status: model.NodeStatusOnline})
+
+	baseTime := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+	for i := 0; i < 5; i++ {
+		nodeID := "n-list-1"
+		if i%2 == 1 {
+			nodeID = "n-list-2"
+		}
+		_, err := h.store.CreateTask(ctx, model.FleetTask{
+			ID:        fmt.Sprintf("task_%02d", i),
+			NodeID:    nodeID,
+			Action:    json.RawMessage(`{"type":"noop"}`),
+			CreatedBy: "op-alice",
+			CreatedAt: baseTime.Add(time.Duration(i) * time.Second),
+		})
+		if err != nil {
+			t.Fatalf("seed task %d: %v", i, err)
+		}
+	}
+
+	// Page 1 (limit=2) -> task_04, task_03 + next_cursor
+	p1 := h.doReq(t, http.MethodGet, "/api/v1/tasks?limit=2", nil, operatorHeaders())
+	var b1 struct {
+		Tasks      []model.FleetTask `json:"tasks"`
+		NextCursor string            `json:"next_cursor"`
+	}
+	_ = json.NewDecoder(p1.Body).Decode(&b1)
+	p1.Body.Close()
+	if p1.StatusCode != http.StatusOK || len(b1.Tasks) != 2 || b1.Tasks[0].ID != "task_04" || b1.Tasks[1].ID != "task_03" || b1.NextCursor == "" {
+		t.Fatalf("unexpected page 1: status=%d tasks=%+v cursor=%q", p1.StatusCode, b1.Tasks, b1.NextCursor)
+	}
+
+	// Page 2 using before cursor -> task_02, task_01
+	p2 := h.doReq(t, http.MethodGet, "/api/v1/tasks?limit=2&before="+b1.NextCursor, nil, operatorHeaders())
+	var b2 struct {
+		Tasks      []model.FleetTask `json:"tasks"`
+		NextCursor string            `json:"next_cursor"`
+	}
+	_ = json.NewDecoder(p2.Body).Decode(&b2)
+	p2.Body.Close()
+	if p2.StatusCode != http.StatusOK || len(b2.Tasks) != 2 || b2.Tasks[0].ID != "task_02" || b2.Tasks[1].ID != "task_01" || b2.NextCursor == "" {
+		t.Fatalf("unexpected page 2: status=%d tasks=%+v cursor=%q", p2.StatusCode, b2.Tasks, b2.NextCursor)
+	}
+
+	// Page 3 -> task_00, empty next_cursor
+	p3 := h.doReq(t, http.MethodGet, "/api/v1/tasks?limit=2&before="+b2.NextCursor, nil, operatorHeaders())
+	var b3 struct {
+		Tasks      []model.FleetTask `json:"tasks"`
+		NextCursor string            `json:"next_cursor"`
+	}
+	_ = json.NewDecoder(p3.Body).Decode(&b3)
+	p3.Body.Close()
+	if p3.StatusCode != http.StatusOK || len(b3.Tasks) != 1 || b3.Tasks[0].ID != "task_00" || b3.NextCursor != "" {
+		t.Fatalf("unexpected page 3: status=%d tasks=%+v cursor=%q", p3.StatusCode, b3.Tasks, b3.NextCursor)
+	}
+
+	// Filter by node_id=n-list-2 -> 2 tasks
+	fResp := h.doReq(t, http.MethodGet, "/api/v1/tasks?node_id=n-list-2&state=queued", nil, operatorHeaders())
+	var fb struct {
+		Tasks []model.FleetTask `json:"tasks"`
+	}
+	_ = json.NewDecoder(fResp.Body).Decode(&fb)
+	fResp.Body.Close()
+	if fResp.StatusCode != http.StatusOK || len(fb.Tasks) != 2 {
+		t.Fatalf("expected 2 filtered tasks for n-list-2, got status=%d len=%d", fResp.StatusCode, len(fb.Tasks))
+	}
+
+	// Invalid query params -> 400 INVALID_QUERY
+	for _, badPath := range []string{"/api/v1/tasks?state=bogus", "/api/v1/tasks?limit=0", "/api/v1/tasks?before=!!!bad"} {
+		r := h.doReq(t, http.MethodGet, badPath, nil, operatorHeaders())
+		r.Body.Close()
+		if r.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 INVALID_QUERY for %s, got %d", badPath, r.StatusCode)
+		}
+	}
+
+	// MCP fleet_update_node_config must record ALLOWED and DENIED audit entries.
+	mcpBad := h.doReq(t, http.MethodPost, "/mcp", map[string]any{
+		"jsonrpc": "2.0", "id": 10, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "fleet_update_node_config",
+			"arguments": map[string]any{"node_id": "n-list-1", "chrome_profile_dir": "/etc/passwd"},
+		},
+	}, operatorHeaders())
+	mcpBad.Body.Close()
+	mcpGood := h.doReq(t, http.MethodPost, "/mcp", map[string]any{
+		"jsonrpc": "2.0", "id": 11, "method": "tools/call",
+		"params": map[string]any{
+			"name":      "fleet_update_node_config",
+			"arguments": map[string]any{"node_id": "n-list-1", "chrome_profile_dir": "/var/lib/cgc/profiles/n-list-1"},
+		},
+	}, operatorHeaders())
+	mcpGood.Body.Close()
+
+	logs, _ := h.store.ListAuditLogs(ctx, 50)
+	var mcpAllow, mcpDeny bool
+	for _, l := range logs {
+		if l.Action == "update_node_config" && l.TargetID == "n-list-1" && bytes.Contains(l.Detail, []byte(`"source":"mcp"`)) {
+			if l.Decision == "ALLOWED" {
+				mcpAllow = true
+			}
+			if l.Decision == "DENIED" {
+				mcpDeny = true
+			}
+		}
+	}
+	if !mcpAllow || !mcpDeny {
+		t.Fatalf("expected both ALLOWED and DENIED MCP audit entries, got allow=%v deny=%v", mcpAllow, mcpDeny)
+	}
+}
+
+// 16. S1: max_claim=0 renews lease without claiming queued tasks; max_claim=N caps claimed batch.
+func TestLeaseMaxClaimZeroBackpressure(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	_, _ = h.store.UpsertNode(ctx, model.Node{ID: "bp-node", Hostname: "bp-node", Role: model.NodeRoleWorker, Status: model.NodeStatusOnline})
+
+	for i := 0; i < 3; i++ {
+		_, _ = h.store.CreateTask(ctx, model.FleetTask{
+			NodeID:    "bp-node",
+			Action:    json.RawMessage(`{"type":"noop"}`),
+			CreatedBy: "op-alice",
+		})
+	}
+
+	// max_claim=0 must renew lease without claiming any tasks.
+	r0 := h.doReq(t, http.MethodPost, "/api/v1/worker/nodes/bp-node/lease", map[string]any{
+		"hostname":  "bp-node",
+		"holder_id": "bp-holder",
+		"max_claim": 0,
+	}, workerHeaders("bp-node"))
+	var b0 struct {
+		Lease model.NodeLease   `json:"lease"`
+		Tasks []model.FleetTask `json:"tasks"`
+	}
+	_ = json.NewDecoder(r0.Body).Decode(&b0)
+	r0.Body.Close()
+	if r0.StatusCode != http.StatusOK || b0.Lease.FenceToken < 1 || len(b0.Tasks) != 0 {
+		t.Fatalf("expected 0 tasks when max_claim=0, got status=%d tasks=%d", r0.StatusCode, len(b0.Tasks))
+	}
+
+	// max_claim=2 claims exactly 2 tasks, leaving 1 queued.
+	r2 := h.doReq(t, http.MethodPost, "/api/v1/worker/nodes/bp-node/lease", map[string]any{
+		"hostname":  "bp-node",
+		"holder_id": "bp-holder",
+		"max_claim": 2,
+	}, workerHeaders("bp-node"))
+	var b2 struct {
+		Tasks []model.FleetTask `json:"tasks"`
+	}
+	_ = json.NewDecoder(r2.Body).Decode(&b2)
+	r2.Body.Close()
+	if r2.StatusCode != http.StatusOK || len(b2.Tasks) != 2 {
+		t.Fatalf("expected 2 claimed tasks when max_claim=2, got status=%d tasks=%d", r2.StatusCode, len(b2.Tasks))
 	}
 }

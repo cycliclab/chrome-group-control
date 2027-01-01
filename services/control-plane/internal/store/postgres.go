@@ -40,7 +40,6 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
 ON CONFLICT (id) DO UPDATE SET
     hostname = EXCLUDED.hostname,
     tailscale_tag = EXCLUDED.tailscale_tag,
-    role = EXCLUDED.role,
     status = EXCLUDED.status,
     fence_token = GREATEST(nodes.fence_token, EXCLUDED.fence_token),
     width = EXCLUDED.width,
@@ -336,6 +335,74 @@ FROM fleet_tasks WHERE id = $1`
 	return t, nil
 }
 
+func (p *PostgresStore) ListTasks(ctx context.Context, filter TaskListFilter) ([]model.FleetTask, string, error) {
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = DefaultTaskListLimit
+	}
+	if limit > MaxTaskListLimit {
+		limit = MaxTaskListLimit
+	}
+
+	const q = `
+SELECT id, node_id, COALESCE(batch_id,''), fence_token, state, action_json,
+       completion_spec_json, result_json, COALESCE(error_message,''),
+       created_by, created_at, updated_at
+FROM fleet_tasks
+WHERE ($1 = '' OR node_id = $1)
+  AND ($2 = '' OR state = $2)
+  AND (NOT $3 OR (created_at, id) < ($4, $5))
+ORDER BY created_at DESC, id DESC
+LIMIT $6`
+
+	beforeTime := filter.BeforeTime
+	if !filter.HasCursor {
+		beforeTime = time.Unix(0, 0).UTC()
+	}
+	rows, err := p.db.QueryContext(ctx, q,
+		filter.NodeID, string(filter.State), filter.HasCursor, beforeTime, filter.BeforeID, limit+1,
+	)
+	if err != nil {
+		return nil, "", err
+	}
+	defer rows.Close()
+
+	out := make([]model.FleetTask, 0, limit)
+	for rows.Next() {
+		var t model.FleetTask
+		var stateStr string
+		var specRaw, resRaw []byte
+		if err := rows.Scan(
+			&t.ID, &t.NodeID, &t.BatchID, &t.FenceToken, &stateStr, &t.Action,
+			&specRaw, &resRaw, &t.ErrorMessage, &t.CreatedBy, &t.CreatedAt, &t.UpdatedAt,
+		); err != nil {
+			return nil, "", err
+		}
+		t.State = model.TaskState(stateStr)
+		if len(specRaw) > 0 {
+			var cs model.CompletionSpec
+			if err := json.Unmarshal(specRaw, &cs); err == nil {
+				t.CompletionSpec = &cs
+			}
+		}
+		if len(resRaw) > 0 {
+			t.Result = json.RawMessage(resRaw)
+		}
+		out = append(out, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, "", err
+	}
+
+	var nextCursor string
+	if len(out) > limit {
+		out = out[:limit]
+		last := out[limit-1]
+		nextCursor = EncodeTaskCursor(last.CreatedAt, last.ID)
+	}
+	return out, nextCursor, nil
+}
+
 // ClaimQueuedTasks atomically claims queued tasks for nodeID using SELECT ... FOR UPDATE SKIP LOCKED.
 func (p *PostgresStore) ClaimQueuedTasks(ctx context.Context, nodeID string, limit int) ([]model.FleetTask, error) {
 	if limit <= 0 {
@@ -420,8 +487,9 @@ func (p *PostgresStore) TransitionTask(
 	defer func() { _ = tx.Rollback() }()
 
 	var ownerNode, curStateStr string
-	if err := tx.QueryRowContext(ctx, `SELECT node_id, state FROM fleet_tasks WHERE id = $1 FOR UPDATE`, taskID).
-		Scan(&ownerNode, &curStateStr); err != nil {
+	var taskFence int64
+	if err := tx.QueryRowContext(ctx, `SELECT node_id, state, fence_token FROM fleet_tasks WHERE id = $1 FOR UPDATE`, taskID).
+		Scan(&ownerNode, &curStateStr, &taskFence); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return model.FleetTask{}, ErrTaskNotFound
 		}
@@ -431,15 +499,20 @@ func (p *PostgresStore) TransitionTask(
 		return model.FleetTask{}, ErrPermissionDenied
 	}
 
-	var curFence int64
-	if err := tx.QueryRowContext(ctx, `SELECT fence_token FROM nodes WHERE id = $1`, nodeID).Scan(&curFence); err != nil {
+	var nodeFence int64
+	if err := tx.QueryRowContext(ctx, `SELECT fence_token FROM nodes WHERE id = $1`, nodeID).Scan(&nodeFence); err != nil {
 		return model.FleetTask{}, err
 	}
-	if fenceToken < curFence {
+	if fenceToken != nodeFence || fenceToken != taskFence {
 		_, _ = tx.ExecContext(ctx,
 			`INSERT INTO audit_logs (actor_role, actor_id, action, target_id, decision, detail_json)
 			 VALUES ('worker', $1, 'task.transition', $2, 'DENIED', $3)`,
-			nodeID, taskID, mustJSON(map[string]any{"reason": "stale fence token", "provided": fenceToken, "current": curFence}),
+			nodeID, taskID, mustJSON(map[string]any{
+				"reason":           "stale or mismatched fence token",
+				"provided":         fenceToken,
+				"node_fence_token": nodeFence,
+				"task_fence_token": taskFence,
+			}),
 		)
 		_ = tx.Commit()
 		return model.FleetTask{}, ErrStaleFenceToken
@@ -449,11 +522,15 @@ func (p *PostgresStore) TransitionTask(
 		return model.FleetTask{}, fmt.Errorf("%w: %s -> %s", ErrInvalidTransition, curStateStr, nextState)
 	}
 
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE fleet_tasks SET state = $2, fence_token = $3, result_json = COALESCE($4, result_json), error_message = NULLIF($5,''), updated_at = NOW() WHERE id = $1`,
-		taskID, string(nextState), fenceToken, []byte(result), errMsg,
-	); err != nil {
+	res, err := tx.ExecContext(ctx,
+		`UPDATE fleet_tasks SET state = $2, result_json = COALESCE($3, result_json), error_message = NULLIF($4,''), updated_at = NOW() WHERE id = $1 AND fence_token = $5`,
+		taskID, string(nextState), []byte(result), errMsg, fenceToken,
+	)
+	if err != nil {
 		return model.FleetTask{}, err
+	}
+	if rowsAffected, err := res.RowsAffected(); err == nil && rowsAffected == 0 {
+		return model.FleetTask{}, ErrStaleFenceToken
 	}
 	if err := tx.Commit(); err != nil {
 		return model.FleetTask{}, err
