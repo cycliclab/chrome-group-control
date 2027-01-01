@@ -50,7 +50,7 @@ jobs:
           npm --prefix packages/dsh-plugin test
           python3 -m unittest discover -s tests -p "test_*.py" -v
 
-      - name: Run Go Control Plane vet & race-enabled tests
+      - name: Run Go Control Plane vet & race-enabled tests (incl. 50-node soak)
         working-directory: services/control-plane
         run: |
           go vet ./...
@@ -64,6 +64,9 @@ jobs:
 
       - name: Lint Headscale HuJSON grants policy
         run: python3 scripts/lint-headscale-policy.py deploy/headscale/policy.hujson
+
+      - name: Run Wave 6 full-stack security audit
+        run: python3 scripts/security-audit.py
 
       - name: Build plugins (root + packages/dsh-plugin)
         run: |
