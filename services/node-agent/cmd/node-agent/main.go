@@ -33,7 +33,9 @@ const (
 	maxReportAttempts     = 5
 	reportRetryBase       = 1 * time.Second
 	reportRetryMaxWall    = 30 * time.Second
+	minTaskTimeoutSec     = 5
 	defaultTaskTimeoutSec = 120
+	maxTaskTimeoutSec     = 3600
 )
 
 type taskAction struct {
@@ -304,7 +306,7 @@ func main() {
 	height := envIntOr("CGC_VIEWPORT_HEIGHT", 1080)
 	leaseIntervalSec := envIntOr("CGC_LEASE_INTERVAL_SEC", 5)
 	leaseDurationSec := envIntOr("CGC_LEASE_DURATION_SEC", 45)
-	taskTimeoutSec := envIntOr("CGC_DEFAULT_TASK_TIMEOUT_SEC", defaultTaskTimeoutSec)
+	taskTimeoutSec := clampInt(envIntOr("CGC_DEFAULT_TASK_TIMEOUT_SEC", defaultTaskTimeoutSec), minTaskTimeoutSec, maxTaskTimeoutSec)
 	taskQueueCap := clampInt(envIntOr("CGC_TASK_QUEUE_CAP", defaultTaskQueueCap), minTaskQueueCap, maxTaskQueueCap)
 	allowDevAuth := strings.EqualFold(strings.TrimSpace(os.Getenv("CGC_DEV_AUTH_HEADERS")), "true")
 
