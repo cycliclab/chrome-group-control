@@ -298,7 +298,11 @@ type artifactGrantRequest struct {
 }
 
 func (s *Server) handleWorkerArtifactGrant(w http.ResponseWriter, r *http.Request, a actor) {
-	taskID := r.PathValue("id")
+	taskID, err := sanitizeFilename(r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_TASK_ID", "message": err.Error()})
+		return
+	}
 	task, err := s.store.GetTask(r.Context(), taskID)
 	if err != nil {
 		if errors.Is(err, store.ErrTaskNotFound) {
@@ -371,7 +375,11 @@ func (s *Server) handleWorkerArtifactGrant(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleWorkerArtifactUpload(w http.ResponseWriter, r *http.Request, a actor) {
-	taskID := r.PathValue("id")
+	taskID, err := sanitizeFilename(r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_TASK_ID", "message": err.Error()})
+		return
+	}
 	rawFilename := r.PathValue("filename")
 	safeName, err := sanitizeFilename(rawFilename)
 	if err != nil {
@@ -431,34 +439,88 @@ func (s *Server) handleWorkerArtifactUpload(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	payload, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxArtifactBytes))
-	if err != nil {
-		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "ARTIFACT_TOO_LARGE", "message": err.Error()})
-		return
-	}
-
-	sum := sha256.Sum256(payload)
-	shaHex := hex.EncodeToString(sum[:])
+	limited := io.LimitReader(r.Body, maxArtifactBytes+1)
+	hasher := sha256.New()
 	storageKey := filepath.ToSlash(filepath.Join(taskID, safeName))
 
+	var sizeBytes int64
 	if s.cfg.ArtifactDir != "" {
 		dir := filepath.Join(s.cfg.ArtifactDir, taskID)
 		if err := os.MkdirAll(dir, 0o750); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "STORAGE_ERROR", "message": err.Error()})
 			return
 		}
-		if err := os.WriteFile(filepath.Join(dir, safeName), payload, 0o640); err != nil {
+		tmpFile, err := os.CreateTemp(dir, ".upload-*")
+		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "STORAGE_ERROR", "message": err.Error()})
 			return
 		}
+		tmpPath := tmpFile.Name()
+		keepTmp := false
+		defer func() {
+			if !keepTmp {
+				_ = os.Remove(tmpPath)
+			}
+		}()
+
+		n, copyErr := io.Copy(io.MultiWriter(tmpFile, hasher), limited)
+		if copyErr != nil {
+			_ = tmpFile.Close()
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "STORAGE_ERROR", "message": copyErr.Error()})
+			return
+		}
+		if n > maxArtifactBytes {
+			_ = tmpFile.Close()
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+				"error":   "ARTIFACT_TOO_LARGE",
+				"message": fmt.Sprintf("artifact exceeds maximum size of %d bytes", maxArtifactBytes),
+			})
+			return
+		}
+		if err := tmpFile.Chmod(0o640); err != nil {
+			_ = tmpFile.Close()
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "STORAGE_ERROR", "message": err.Error()})
+			return
+		}
+		if err := tmpFile.Sync(); err != nil {
+			_ = tmpFile.Close()
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "STORAGE_ERROR", "message": err.Error()})
+			return
+		}
+		if err := tmpFile.Close(); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "STORAGE_ERROR", "message": err.Error()})
+			return
+		}
+		if err := os.Rename(tmpPath, filepath.Join(dir, safeName)); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "STORAGE_ERROR", "message": err.Error()})
+			return
+		}
+		keepTmp = true
+		sizeBytes = n
+	} else {
+		n, copyErr := io.Copy(io.MultiWriter(io.Discard, hasher), limited)
+		if copyErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "INTERNAL_ERROR", "message": copyErr.Error()})
+			return
+		}
+		if n > maxArtifactBytes {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+				"error":   "ARTIFACT_TOO_LARGE",
+				"message": fmt.Sprintf("artifact exceeds maximum size of %d bytes", maxArtifactBytes),
+			})
+			return
+		}
+		sizeBytes = n
 	}
+
+	shaHex := hex.EncodeToString(hasher.Sum(nil))
 
 	saved, err := s.store.SaveArtifactFenced(r.Context(), model.TaskArtifact{
 		TaskID:     taskID,
 		NodeID:     a.ID,
 		Filename:   safeName,
 		StorageKey: storageKey,
-		SizeBytes:  int64(len(payload)),
+		SizeBytes:  sizeBytes,
 		SHA256:     shaHex,
 	}, fenceToken)
 	if err != nil {
