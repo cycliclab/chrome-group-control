@@ -2,12 +2,15 @@ package api
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
 
 	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/model"
 )
+
+const maxMCPArtifactBytes = 1 << 20 // 1 MiB inline base64 cap for JSON-RPC text responses
 
 // --- Standalone Streamable HTTP MCP (/mcp) ---
 
@@ -61,6 +64,10 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request, a actor) {
 					{"name": "fleet_get_task", "description": "Retrieve task state, result, and uploaded artifacts by task_id."},
 					{"name": "fleet_update_node_config", "description": "Update per-node jailed Chrome profile/download directories."},
 					{"name": "fleet_get_settings", "description": "Read global fleet settings including controller-local mode."},
+					{"name": "fleet_get_artifact", "description": "Retrieve task artifact metadata and optional base64 payload (capped at 1 MiB) by task_id and filename."},
+					{"name": "fleet_create_canary_rollout", "description": "Create and start a signed Ring 0->1->2 canary binary rollout."},
+					{"name": "fleet_get_canary_rollout", "description": "Get state and current ring for a canary rollout by rollout_id."},
+					{"name": "fleet_evaluate_canary_rollout", "description": "Evaluate bake-window node lease health for an active canary rollout (may promote or roll back)."},
 				},
 			},
 		})
@@ -144,6 +151,63 @@ func (s *Server) executeMCPTool(ctx context.Context, a actor, params mcpToolCall
 			return map[string]any{"error": err.Error()}, true
 		}
 		return updated, false
+
+	case "fleet_get_artifact":
+		var args struct {
+			TaskID         string `json:"task_id"`
+			Filename       string `json:"filename"`
+			IncludeContent bool   `json:"include_content,omitempty"`
+		}
+		if err := json.Unmarshal(params.Arguments, &args); err != nil || args.TaskID == "" || args.Filename == "" {
+			return map[string]any{"error": "BAD_REQUEST", "message": "task_id and filename are required"}, true
+		}
+		art, data, status, errPayload := s.lookupAndReadArtifact(ctx, a, args.TaskID, args.Filename, args.IncludeContent)
+		if status >= 400 {
+			return errPayload, true
+		}
+		out := map[string]any{
+			"artifact":      art,
+			"download_path": fmt.Sprintf("/api/v1/tasks/%s/artifacts/%s", art.TaskID, art.Filename),
+		}
+		if args.IncludeContent {
+			if len(data) > maxMCPArtifactBytes {
+				out["content_truncated"] = true
+				out["error"] = "ARTIFACT_TOO_LARGE_FOR_MCP"
+				out["message"] = fmt.Sprintf("artifact exceeds %d byte MCP inline cap; fetch via REST download_path", maxMCPArtifactBytes)
+				return out, true
+			}
+			out["content_base64"] = base64.StdEncoding.EncodeToString(data)
+		}
+		return out, false
+
+	case "fleet_create_canary_rollout":
+		var req createCanaryRolloutRequest
+		if err := json.Unmarshal(params.Arguments, &req); err != nil {
+			return map[string]any{"error": "BAD_REQUEST", "message": "invalid arguments for fleet_create_canary_rollout"}, true
+		}
+		status, payload := s.createCanaryRollout(ctx, a, req)
+		return payload, status >= 400
+
+	case "fleet_get_canary_rollout":
+		var args struct {
+			RolloutID string `json:"rollout_id"`
+		}
+		if err := json.Unmarshal(params.Arguments, &args); err != nil || args.RolloutID == "" {
+			return map[string]any{"error": "BAD_REQUEST", "message": "rollout_id is required"}, true
+		}
+		status, payload := s.getCanaryRollout(ctx, args.RolloutID)
+		return payload, status >= 400
+
+	case "fleet_evaluate_canary_rollout":
+		var args struct {
+			RolloutID string `json:"rollout_id"`
+			evaluateCanaryRequest
+		}
+		if err := json.Unmarshal(params.Arguments, &args); err != nil || args.RolloutID == "" {
+			return map[string]any{"error": "BAD_REQUEST", "message": "rollout_id and health are required"}, true
+		}
+		status, payload := s.evaluateCanaryRollout(ctx, a, args.RolloutID, args.evaluateCanaryRequest)
+		return payload, status >= 400
 
 	default:
 		return map[string]any{"error": fmt.Sprintf("unknown tool: %s", params.Name)}, true
