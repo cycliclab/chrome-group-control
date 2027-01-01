@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -58,11 +59,92 @@ type inputReleaser interface {
 type taskExecutorFunc func(ctx context.Context, task client.Task)
 type sleepFunc func(ctx context.Context, d time.Duration) error
 
+// runtimeConfig holds mutable node configuration guarded by trust narrowing
+// against the immutable local CGC_ALLOWED_ROOT_PREFIXES ceiling.
+type runtimeConfig struct {
+	mu              sync.RWMutex
+	localCeiling    []string
+	allowedPrefixes []string
+	profileDir      string
+	downloadDir     string
+}
+
+func newRuntimeConfig(profileDir, downloadDir string, localCeiling []string) *runtimeConfig {
+	ceiling := slices.Clone(localCeiling)
+	return &runtimeConfig{
+		localCeiling:    ceiling,
+		allowedPrefixes: slices.Clone(ceiling),
+		profileDir:      profileDir,
+		downloadDir:     downloadDir,
+	}
+}
+
+func (c *runtimeConfig) Snapshot() (profileDir, downloadDir string, allowedPrefixes []string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.profileDir, c.downloadDir, slices.Clone(c.allowedPrefixes)
+}
+
+func (c *runtimeConfig) ApplyRemoteConfig(logger *slog.Logger, nc *client.NodeConfig) {
+	if nc == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	effectivePrefixes := c.allowedPrefixes
+	if len(nc.AllowedRootPrefixes) > 0 {
+		resolvedRemote, err := chrome.ValidatePrefixList(nc.AllowedRootPrefixes)
+		if err != nil {
+			logger.Warn("rejecting unsafe remote allowed_root_prefixes", "prefixes", nc.AllowedRootPrefixes, "error", err)
+		} else {
+			withinCeiling := true
+			for _, rp := range resolvedRemote {
+				allowed := false
+				for _, lp := range c.localCeiling {
+					if chrome.IsSubPath(rp, lp) {
+						allowed = true
+						break
+					}
+				}
+				if !allowed {
+					withinCeiling = false
+					logger.Warn("rejecting remote allowed_root_prefixes: expands beyond local ceiling",
+						"remote_prefix", rp,
+						"local_ceiling", c.localCeiling,
+					)
+					break
+				}
+			}
+			if withinCeiling {
+				c.allowedPrefixes = slices.Clone(nc.AllowedRootPrefixes)
+				effectivePrefixes = c.allowedPrefixes
+			}
+		}
+	}
+
+	if strings.TrimSpace(nc.ChromeProfileDir) != "" {
+		if clean, err := chrome.ValidateJailedPath(nc.ChromeProfileDir, effectivePrefixes); err != nil {
+			logger.Warn("rejecting remote chrome_profile_dir", "path", nc.ChromeProfileDir, "error", err)
+		} else {
+			c.profileDir = clean
+		}
+	}
+	if strings.TrimSpace(nc.ChromeDownloadDir) != "" {
+		if clean, err := chrome.ValidateJailedPath(nc.ChromeDownloadDir, effectivePrefixes); err != nil {
+			logger.Warn("rejecting remote chrome_download_dir", "path", nc.ChromeDownloadDir, "error", err)
+		} else {
+			c.downloadDir = clean
+		}
+	}
+}
+
 type runnerConfig struct {
 	Logger        *slog.Logger
 	CP            controlPlaneAPI
 	Watchdog      inputReleaser
 	Guard         *fencing.Guard
+	Config        *runtimeConfig
 	ExecTask      taskExecutorFunc
 	SleepFn       sleepFunc
 	LeaseInterval time.Duration
@@ -161,6 +243,9 @@ func (r *runner) pollOnce(ctx context.Context) {
 			_ = r.cfg.Watchdog.ReleaseAll(context.Background(), "stale_fence_token")
 		}
 		return
+	}
+	if r.cfg.Config != nil {
+		r.cfg.Config.ApplyRemoteConfig(r.cfg.Logger, leaseResp.NodeConfig)
 	}
 
 	for _, task := range leaseResp.Tasks {
@@ -270,18 +355,21 @@ func main() {
 		"task_queue_cap", taskQueueCap,
 	)
 
+	rtCfg := newRuntimeConfig(profileDir, downloadDir, allowedPrefixes)
 	r := newRunner(runnerConfig{
 		Logger:        logger,
 		CP:            cpClient,
 		Watchdog:      watchdog,
 		Guard:         guard,
+		Config:        rtCfg,
 		LeaseInterval: time.Duration(leaseIntervalSec) * time.Second,
 		QueueCap:      taskQueueCap,
 		ExecTask: func(taskCtx context.Context, task client.Task) {
+			curProfile, curDownload, curPrefixes := rtCfg.Snapshot()
 			executeTask(taskCtx, logger, task, guard, watchdog, chromeMgr, selkiesClient, cpClient, chrome.TaskConfig{
-				ProfileDir:      profileDir,
-				DownloadDir:     downloadDir,
-				AllowedPrefixes: allowedPrefixes,
+				ProfileDir:      curProfile,
+				DownloadDir:     curDownload,
+				AllowedPrefixes: curPrefixes,
 				Width:           width,
 				Height:          height,
 			})
@@ -317,14 +405,18 @@ func executeTask(
 	var act taskAction
 	_ = json.Unmarshal(task.Action, &act)
 
-	cfg := baseCfg
+	reportCtx := context.WithoutCancel(ctx)
+	cfg, compSpec, hasCompSpec, err := validateTaskPaths(baseCfg, task.CompletionSpec)
+	if err != nil {
+		logger.Error("task path validation failed", "task_id", task.ID, "fence_token", task.FenceToken, "error", err)
+		_ = reportResultWithRetry(reportCtx, logger, cpClient, nil, task.ID, task.FenceToken, "failed", nil, err.Error())
+		return
+	}
 	cfg.StartURL = act.URL
 
 	if err := cpClient.ReportProgress(ctx, task.ID, task.FenceToken, "running"); err != nil {
 		logger.Warn("failed to report running state", "task_id", task.ID, "error", err)
 	}
-
-	reportCtx := context.WithoutCancel(ctx)
 	if err := chromeMgr.StartForTask(ctx, task.ID, cfg); err != nil {
 		_ = reportResultWithRetry(reportCtx, logger, cpClient, nil, task.ID, task.FenceToken, "failed", nil, err.Error())
 		return
@@ -351,9 +443,9 @@ func executeTask(
 
 	resultPayload := map[string]any{"status": "ok"}
 
-	if len(task.CompletionSpec) > 0 && string(task.CompletionSpec) != "null" {
-		var spec verify.CompletionSpec
-		if err := json.Unmarshal(task.CompletionSpec, &spec); err == nil && spec.WatchDir != "" && spec.Glob != "" {
+	if hasCompSpec && compSpec.WatchDir != "" && compSpec.Glob != "" {
+		spec := compSpec
+		if true {
 			if err := cpClient.ReportProgress(ctx, task.ID, task.FenceToken, "verifying"); err != nil {
 				logger.Warn("failed to report verifying state", "task_id", task.ID, "error", err)
 			}
@@ -482,4 +574,31 @@ func reportResultWithRetry(
 	logger.Error("exhausted retries reporting task result",
 		"task_id", taskID, "fence_token", fenceToken, "state", state, "error", lastErr)
 	return lastErr
+}
+
+func validateTaskPaths(baseCfg chrome.TaskConfig, rawSpec json.RawMessage) (chrome.TaskConfig, verify.CompletionSpec, bool, error) {
+	cfg := baseCfg
+	cleanProfile, err := chrome.ValidateJailedPath(cfg.ProfileDir, cfg.AllowedPrefixes)
+	if err != nil {
+		return cfg, verify.CompletionSpec{}, false, fmt.Errorf("profile_dir: %w", err)
+	}
+	cleanDownload, err := chrome.ValidateJailedPath(cfg.DownloadDir, cfg.AllowedPrefixes)
+	if err != nil {
+		return cfg, verify.CompletionSpec{}, false, fmt.Errorf("download_dir: %w", err)
+	}
+	cfg.ProfileDir = cleanProfile
+	cfg.DownloadDir = cleanDownload
+
+	var spec verify.CompletionSpec
+	if len(rawSpec) > 0 && string(rawSpec) != "null" {
+		if err := json.Unmarshal(rawSpec, &spec); err == nil && spec.WatchDir != "" {
+			cleanWatch, err := chrome.ValidateJailedPath(spec.WatchDir, cfg.AllowedPrefixes)
+			if err != nil {
+				return cfg, verify.CompletionSpec{}, false, fmt.Errorf("completion_spec.watch_dir: %w", err)
+			}
+			spec.WatchDir = cleanWatch
+			return cfg, spec, true, nil
+		}
+	}
+	return cfg, spec, false, nil
 }
