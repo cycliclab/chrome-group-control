@@ -1,6 +1,6 @@
 [Unit]
 Description=DeepSeek Harness (DSH 0.3.0-rc.5) Headless Web Thin Client
-Documentation=https://github.com/cycliclab/chrome-group-control
+Documentation=https://github.com/cycliclab/dsh-chrome-fleet
 After=network-online.target tailscaled.service
 Wants=network-online.target
 

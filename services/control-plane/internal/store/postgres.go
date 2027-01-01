@@ -10,7 +10,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/model"
+	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/model"
 )
 
 // PostgresStore implements Store against PostgreSQL 16 using standard database/sql

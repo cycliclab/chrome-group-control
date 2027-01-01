@@ -45,7 +45,7 @@ class TestWave3NodeAgent(unittest.TestCase):
             self.assertTrue((go_root / rel).is_file(), f"Missing Node Agent file: {rel}")
 
         go_mod = (go_root / "go.mod").read_text(encoding="utf-8")
-        self.assertIn("module github.com/cycliclab/chrome-group-control/services/node-agent", go_mod)
+        self.assertIn("module github.com/cycliclab/dsh-chrome-fleet/services/node-agent", go_mod)
         self.assertIn("go 1.24", go_mod)
 
 

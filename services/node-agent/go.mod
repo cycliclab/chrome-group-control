@@ -1,3 +1,3 @@
-module github.com/cycliclab/chrome-group-control/services/node-agent
+module github.com/cycliclab/dsh-chrome-fleet/services/node-agent
 
 go 1.24

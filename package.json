@@ -6,7 +6,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/cycliclab/chrome-group-control.git"
+    "url": "git+https://github.com/cycliclab/dsh-chrome-fleet.git"
   },
   "workspaces": [
     "packages/*"

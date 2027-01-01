@@ -6,7 +6,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/model"
+	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/model"
 )
 
 var (

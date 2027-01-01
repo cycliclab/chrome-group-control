@@ -80,7 +80,7 @@ class TestWave2ControlPlane(unittest.TestCase):
             self.assertTrue((go_root / rel).is_file(), f"Missing Go source file: {rel}")
 
         go_mod = (go_root / "go.mod").read_text(encoding="utf-8")
-        self.assertIn("module github.com/cycliclab/chrome-group-control/services/control-plane", go_mod)
+        self.assertIn("module github.com/cycliclab/dsh-chrome-fleet/services/control-plane", go_mod)
         self.assertIn("go 1.24", go_mod)
 
 

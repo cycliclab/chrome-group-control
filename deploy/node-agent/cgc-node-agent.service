@@ -1,6 +1,6 @@
 [Unit]
 Description=Chrome Group Control Node Agent
-Documentation=https://github.com/cycliclab/chrome-group-control
+Documentation=https://github.com/cycliclab/dsh-chrome-fleet
 After=network-online.target selkies.service
 Wants=network-online.target selkies.service
 
