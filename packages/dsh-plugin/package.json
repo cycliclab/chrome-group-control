@@ -2,7 +2,7 @@
   "name": "@cycliclab/dsh-chrome-group-control",
   "version": "2.0.0",
   "private": true,
-  "description": "Stateless DeepSeek Harness (DSH 0.3.0-rc.4) thin client plugin for Chrome Group Control with static WebP node wall and in-wall fleet configuration.",
+  "description": "Stateless DeepSeek Harness (DSH 0.3.0-rc.5) thin client plugin for Chrome Group Control with static WebP node wall and in-wall fleet configuration.",
   "keywords": [
     "dsh-plugin",
     "deepseek-harness",
@@ -54,7 +54,7 @@
   },
   "engines": {
     "node": "^24.22.3 || >=26.13.1",
-    "dsh": ">=0.3.0-rc.4 <0.4.0-0"
+    "dsh": "0.3.0-rc.5"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",

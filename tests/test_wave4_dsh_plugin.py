@@ -40,7 +40,7 @@ class TestWave4DshWebDeploy(unittest.TestCase):
         content = env_path.read_text(encoding="utf-8")
         active = "\n".join(_active_lines(content))
 
-        self.assertIn("DSH_PINNED_VERSION=0.3.0-rc.4", active)
+        self.assertIn("DSH_PINNED_VERSION=0.3.0-rc.5", active)
         self.assertIn("DSH_WORKSPACE_CHANGES_ENABLED=false", active)
         self.assertIn("CGC_PROTOCOL_VERSION=1", active)
         self.assertNotIn("[::1]", active)
@@ -69,7 +69,7 @@ class TestWave4DshPluginContract(unittest.TestCase):
             pkg["engines"],
             {
                 "node": "^24.22.3 || >=26.13.1",
-                "dsh": ">=0.3.0-rc.4 <0.4.0-0",
+                "dsh": "0.3.0-rc.5",
             },
         )
         self.assertEqual(

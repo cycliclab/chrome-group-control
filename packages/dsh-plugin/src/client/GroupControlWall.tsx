@@ -41,7 +41,7 @@ export function computeNormalizedCoords(
 }
 
 /**
- * Zero-video-stream GroupControlWall for DSH 0.3.0-rc.4.
+ * Zero-video-stream GroupControlWall for DSH 0.3.0-rc.5.
  * - Renders node cards exclusively via on-demand static WebP `<img>` elements
  *   (strictly zero HTML video tags, iframe embeds, or real-time stream decoders).
  * - Enforces explicit operator confirmation before multi-node broadcast actions.

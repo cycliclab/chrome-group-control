@@ -1,6 +1,6 @@
 # `@cycliclab/dsh-chrome-group-control`
 
-Stateless DeepSeek Harness (`@deepseek-ai/dsh@0.3.0-rc.4`) thin client plugin for **Chrome Group Control v2** (private workspace package, installed from source).
+Stateless DeepSeek Harness (`@deepseek-ai/dsh@0.3.0-rc.5`) thin client plugin for **Chrome Group Control v2** (private workspace package, installed from source).
 
 ## Local Install
 

@@ -1,6 +1,6 @@
 # `@cycliclab/dsh-chrome-group-control`
 
-面向 **Chrome Group Control v2** 的无状态 DeepSeek Harness（`@deepseek-ai/dsh@0.3.0-rc.4`）瘦客户端插件（私有仓库包，从源码本地构建加载）。
+面向 **Chrome Group Control v2** 的无状态 DeepSeek Harness（`@deepseek-ai/dsh@0.3.0-rc.5`）瘦客户端插件（私有仓库包，从源码本地构建加载）。
 
 ## 本地构建与加载
 
