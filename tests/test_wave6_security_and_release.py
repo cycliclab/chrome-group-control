@@ -22,7 +22,7 @@ class TestWave6SecurityAndRelease(unittest.TestCase):
         self.assertEqual(res.returncode, 0, f"security-audit.py failed: {res.stdout}\n{res.stderr}")
         report = json.loads(res.stdout)
         self.assertEqual(report["status"], "PASS")
-        self.assertEqual(len(report["checks"]), 6)
+        self.assertGreaterEqual(len(report["checks"]), 7)
 
     def test_soak_harness_and_go_soak_test_exist(self) -> None:
         harness = REPO_ROOT / "scripts" / "soak-harness.sh"

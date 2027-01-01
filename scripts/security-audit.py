@@ -1,23 +1,28 @@
 #!/usr/bin/env python3
-"""Wave 6 full-stack automated security audit for cycliclab/chrome-group-control.
+"""Full-stack automated security audit for cycliclab/chrome-group-control.
 
-Verifies all six defense-in-depth security invariants:
+Verifies all seven defense-in-depth security invariants:
 1. Headscale 4-tag HuJSON `grants` isolation (no lateral chrome-node or operator->chrome-node bypass).
 2. Control Plane `role=worker` mTLS unidirectional RBAC and cross-node worker denial.
 3. Path-jail enforcement on configurable `chrome_profile_dir` / `chrome_download_dir`.
 4. DSH 0.3.0-rc.4 runtime guardrails (#16597 Workspace Changes disabled, #14514 NO_PROXY without [::1]).
 5. Zero CDP or Chrome automation flags across runtime services and thin DSH plugin.
 6. Append-only PostgreSQL `audit_logs` protection (immutable rules blocking UPDATE/DELETE).
+7. Zero retired legacy v0.1.0 components (`Ntarasiuk/glass`, `mcp__glass__`, `ansible-flow-mcp`) in v2 runtime code/deploy.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+LEGACY_RE = re.compile(r"(Ntarasiuk/glass|mcp__glass__|ansible-flow-mcp)", re.IGNORECASE)
+SKIP_DIRS = {"node_modules", ".git", "dist", "__pycache__"}
 
 
 def audit_headscale_grants() -> list[str]:
@@ -82,6 +87,23 @@ def audit_zero_cdp_and_loopback_selkies() -> list[str]:
     return errors
 
 
+def audit_zero_legacy_v1_artifacts() -> list[str]:
+    errors: list[str] = []
+    for base_name in ("packages", "services", "deploy"):
+        base = REPO_ROOT / base_name
+        if not base.exists():
+            continue
+        for walk_root, dirs, files in os.walk(base):
+            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+            for name in sorted(files):
+                fp = Path(walk_root) / name
+                text = fp.read_text(encoding="utf-8", errors="replace")
+                m = LEGACY_RE.search(text)
+                if m is not None:
+                    errors.append(f"Retired legacy reference {m.group(0)!r} found in {fp.relative_to(REPO_ROOT)}")
+    return errors
+
+
 def run_all_checks() -> dict[str, list[str]]:
     return {
         "headscale_grants": audit_headscale_grants(),
@@ -90,6 +112,7 @@ def run_all_checks() -> dict[str, list[str]]:
         "dsh_guardrails": audit_dsh_guardrails(),
         "append_only_audit_logs": audit_append_only_audit_logs(),
         "selkies_loopback": audit_zero_cdp_and_loopback_selkies(),
+        "zero_legacy_v1_artifacts": audit_zero_legacy_v1_artifacts(),
     }
 
 

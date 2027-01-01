@@ -28,6 +28,8 @@ type taskAction struct {
 	FromY float64 `json:"from_y,omitempty"`
 	X     float64 `json:"x,omitempty"`
 	Y     float64 `json:"y,omitempty"`
+	XNorm float64 `json:"x_norm,omitempty"`
+	YNorm float64 `json:"y_norm,omitempty"`
 	Key   string  `json:"key,omitempty"`
 }
 
@@ -185,9 +187,13 @@ func executeTask(
 	}()
 
 	if act.Type == "click" {
+		targetX, targetY := act.X, act.Y
+		if act.XNorm > 0 || act.YNorm > 0 {
+			targetX, targetY = act.XNorm, act.YNorm
+		}
 		if err := selkiesClient.MoveAndClick(ctx,
 			selkies.Point{X: act.FromX, Y: act.FromY},
-			selkies.Point{X: act.X, Y: act.Y},
+			selkies.Point{X: targetX, Y: targetY},
 			cfg.Width, cfg.Height, 12,
 		); err != nil {
 			_ = cpClient.ReportResult(ctx, task.ID, task.FenceToken, "failed", nil, err.Error())

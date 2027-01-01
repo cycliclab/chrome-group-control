@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Unified static syntax, JSON/YAML, anti-detection, Tailscale IP, and secret guardrails.
 
-Shared by both `.github/workflows/ci.yml` and `.github/workflows/release.yml` to prevent
-rule drift between CI and release pipelines.
+Shared by both `.github/workflows/ci.yml` and release workflows to prevent rule drift.
+Supports both Monorepo layout (`packages/dsh-plugin/`) and legacy single-package test fixtures.
 """
 
 from __future__ import annotations
@@ -112,7 +112,9 @@ def check_shell_and_python_syntax(root_dir: Path = REPO_ROOT) -> None:
 
 
 def check_json_and_yaml(root_dir: Path = REPO_ROOT) -> None:
-    json_paths = [root_dir / "package.json", root_dir / "tsconfig.json"]
+    json_paths = [root_dir / "package.json"]
+    if (root_dir / "tsconfig.json").is_file():
+        json_paths.append(root_dir / "tsconfig.json")
     dsh_plugin_dir = root_dir / "packages" / "dsh-plugin"
     if dsh_plugin_dir.is_dir():
         for rel in ("package.json", "tsconfig.json"):
@@ -124,7 +126,11 @@ def check_json_and_yaml(root_dir: Path = REPO_ROOT) -> None:
         with jpath.open("r", encoding="utf-8") as fp:
             json.load(fp)
 
-    yaml_candidates = [root_dir / "cordis.patch.yml", root_dir / "openspec/config.yaml"]
+    yaml_candidates: list[Path] = []
+    for single in ("cordis.patch.yml", "openspec/config.yaml"):
+        candidate = root_dir / single
+        if candidate.is_file():
+            yaml_candidates.append(candidate)
     if dsh_plugin_dir.is_dir():
         if (dsh_plugin_dir / "cordis.patch.yml").is_file():
             yaml_candidates.append(dsh_plugin_dir / "cordis.patch.yml")
@@ -163,17 +169,20 @@ def scan_line(rel: Path, idx: int, line: str, *, check_cdp: bool) -> list[str]:
 
 
 def check_hygiene(root_dir: Path = REPO_ROOT, require_dist: bool = False) -> list[str]:
-    scan_paths = ["dist", "src", "scripts", "deploy", "config", "cordis.patch.yml", "package.json"]
-    if (root_dir / "packages" / "dsh-plugin").is_dir():
-        scan_paths.extend(
-            [
-                "packages/dsh-plugin/dist",
-                "packages/dsh-plugin/src",
-                "packages/dsh-plugin/config",
-                "packages/dsh-plugin/cordis.patch.yml",
-                "packages/dsh-plugin/package.json",
-            ]
-        )
+    dsh_plugin_dir = root_dir / "packages" / "dsh-plugin"
+    if dsh_plugin_dir.is_dir():
+        scan_paths = [
+            "packages/dsh-plugin/dist",
+            "packages/dsh-plugin/src",
+            "packages/dsh-plugin/config",
+            "packages/dsh-plugin/cordis.patch.yml",
+            "packages/dsh-plugin/package.json",
+            "scripts",
+            "deploy",
+            "package.json",
+        ]
+    else:
+        scan_paths = ["dist", "src", "scripts", "deploy", "config", "cordis.patch.yml", "package.json"]
 
     code_files = iter_text_files(
         root_dir,

@@ -281,6 +281,34 @@ export function apply(
 
   ctx.server.route(
     'GET',
+    `${ROUTE_PREFIX}/tasks/:id/artifacts/:filename`,
+    async (req: PluginHttpRequest): Promise<PluginHttpResponse> => {
+      const taskId = req.params.id
+      const filename = req.params.filename
+      if (!taskId || !filename) {
+        return {
+          status: 400,
+          headers: okHeaders,
+          body: { error: 'BAD_REQUEST', message: 'task id and filename are required' },
+        }
+      }
+      try {
+        const art = await client.downloadTaskArtifact(taskId, filename)
+        const headers: Record<string, string> = {
+          ...okHeaders,
+          'Content-Type': art.contentType,
+          'Content-Disposition': `attachment; filename="${filename.replace(/"/g, '')}"`,
+        }
+        if (art.sha256) headers['X-CGC-Artifact-SHA256'] = art.sha256
+        return { status: 200, headers, binaryBody: art.data }
+      } catch (err) {
+        return errorToResponse(err)
+      }
+    },
+  )
+
+  ctx.server.route(
+    'GET',
     `${ROUTE_PREFIX}/audit`,
     async (req: PluginHttpRequest): Promise<PluginHttpResponse> => {
       const rawLimit = req.query.limit
