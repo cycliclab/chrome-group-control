@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/canary"
@@ -16,14 +17,22 @@ import (
 
 // handleMetrics exposes lightweight Prometheus text exposition metrics for fleet observability.
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
-	nodes, _ := s.store.ListNodes(r.Context())
+	nodes, err := s.store.ListNodes(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "METRICS_STORE_ERROR", "message": "failed to list nodes"})
+		return
+	}
 	online := 0
 	for _, n := range nodes {
 		if n.Status == model.NodeStatusOnline {
 			online++
 		}
 	}
-	logs, _ := s.store.ListAuditLogs(r.Context(), 1000)
+	logs, err := s.store.ListAuditLogs(r.Context(), 1000)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "METRICS_STORE_ERROR", "message": "failed to list audit logs"})
+		return
+	}
 
 	s.canaryMu.RLock()
 	rolloutCount := len(s.rollouts)
@@ -51,7 +60,11 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 // handleDownloadTaskArtifact allows authenticated Operators to download a task artifact
 // verified by filename sanitization and task metadata lookup.
 func (s *Server) handleDownloadTaskArtifact(w http.ResponseWriter, r *http.Request, a actor) {
-	taskID := r.PathValue("id")
+	taskID, err := sanitizeFilename(r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_TASK_ID", "message": err.Error()})
+		return
+	}
 	safeName, err := sanitizeFilename(r.PathValue("filename"))
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_FILENAME", "message": err.Error()})
@@ -79,7 +92,13 @@ func (s *Server) handleDownloadTaskArtifact(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "ARTIFACT_STORAGE_DISABLED", "message": "artifact directory is not configured"})
 		return
 	}
-	fullPath := filepath.Join(s.cfg.ArtifactDir, taskID, safeName)
+	cleanBase := filepath.Clean(s.cfg.ArtifactDir)
+	fullPath := filepath.Clean(filepath.Join(cleanBase, taskID, safeName))
+	rel, err := filepath.Rel(cleanBase, fullPath)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_ARTIFACT_PATH", "message": "artifact path escapes storage root"})
+		return
+	}
 	data, err := os.ReadFile(fullPath)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "ARTIFACT_FILE_MISSING", "message": "artifact payload unavailable"})

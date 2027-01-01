@@ -206,7 +206,9 @@ func executeTask(
 	if len(task.CompletionSpec) > 0 && string(task.CompletionSpec) != "null" {
 		var spec verify.CompletionSpec
 		if err := json.Unmarshal(task.CompletionSpec, &spec); err == nil && spec.WatchDir != "" && spec.Glob != "" {
-			_ = cpClient.ReportProgress(ctx, task.ID, task.FenceToken, "verifying")
+			if err := cpClient.ReportProgress(ctx, task.ID, task.FenceToken, "verifying"); err != nil {
+				logger.Warn("failed to report verifying state", "task_id", task.ID, "error", err)
+			}
 			art, err := verify.VerifyCompletion(ctx, spec, 200*time.Millisecond)
 			if err != nil {
 				_ = cpClient.ReportResult(ctx, task.ID, task.FenceToken, "failed", nil, err.Error())
@@ -223,11 +225,15 @@ func executeTask(
 		}
 	}
 
-	if frame, err := selkiesClient.CaptureSingleFrameWebP(ctx); err == nil && len(frame) > 0 {
-		_ = cpClient.UploadFrameWebP(ctx, frame)
+	if frame, err := selkiesClient.CaptureSingleFrameWebP(ctx); err != nil {
+		logger.Warn("failed to capture completion WebP frame", "task_id", task.ID, "error", err)
+	} else if len(frame) > 0 {
+		if err := cpClient.UploadFrameWebP(ctx, frame); err != nil {
+			logger.Warn("failed to upload completion WebP frame", "task_id", task.ID, "error", err)
+		}
 	}
 
-	_ = cpClient.ReportResult(ctx, task.ID, task.FenceToken, "completed", resultPayload, "")
+	reportResultWithRetry(ctx, logger, cpClient, task.ID, task.FenceToken, "completed", resultPayload, "")
 }
 
 func envOr(key, fallback string) string {
@@ -255,4 +261,35 @@ func splitCSV(raw string) []string {
 		}
 	}
 	return out
+}
+
+func reportResultWithRetry(
+	ctx context.Context,
+	logger *slog.Logger,
+	cpClient *client.Client,
+	taskID string,
+	fenceToken int64,
+	state string,
+	result map[string]any,
+	errMsg string,
+) {
+	backoff := 200 * time.Millisecond
+	for attempt := 1; attempt <= 3; attempt++ {
+		err := cpClient.ReportResult(ctx, taskID, fenceToken, state, result, errMsg)
+		if err == nil {
+			return
+		}
+		logger.Warn("failed to report task result", "task_id", taskID, "state", state, "attempt", attempt, "error", err)
+		if attempt < 3 {
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			backoff *= 2
+		}
+	}
+	logger.Error("exhausted retries reporting task result", "task_id", taskID, "state", state)
 }
