@@ -1,0 +1,133 @@
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/api"
+	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/gateway"
+	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/lease"
+	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/store"
+)
+
+func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	slog.SetDefault(logger)
+
+	addr := envOr("CGC_LISTEN_ADDR", ":8443")
+	queueSize := envIntOr("CGC_NODE_QUEUE_SIZE", gateway.DefaultQueueSize)
+	sweepIntervalSec := envIntOr("CGC_LEASE_SWEEP_INTERVAL_SEC", 5)
+	artifactDir := envOr("CGC_ARTIFACT_DIR", "/var/lib/cgc/artifacts")
+	publicBaseURL := strings.TrimSpace(os.Getenv("CGC_PUBLIC_BASE_URL"))
+	operatorToken := strings.TrimSpace(os.Getenv("CGC_OPERATOR_TOKEN"))
+	artifactSecret := []byte(strings.TrimSpace(os.Getenv("CGC_ARTIFACT_SIGNING_SECRET")))
+	allowDevAuth := strings.EqualFold(strings.TrimSpace(os.Getenv("CGC_ALLOW_DEV_AUTH_HEADERS")), "true")
+
+	// MemoryStore is used as the zero-dependency runtime store when no SQL driver
+	// is registered; PostgresStore is wired when a PostgreSQL database/sql driver
+	// is compiled in (see migrations/0001_init.sql and internal/store/postgres.go).
+	var st store.Store = store.NewMemoryStore()
+
+	hub := gateway.NewHub(queueSize)
+	sweeper := lease.NewSweeper(st, time.Duration(sweepIntervalSec)*time.Second)
+
+	srv := api.NewServer(st, hub, api.Config{
+		OperatorToken:       operatorToken,
+		ArtifactSecret:      artifactSecret,
+		ArtifactDir:         artifactDir,
+		PublicBaseURL:       publicBaseURL,
+		AllowDevAuthHeaders: allowDevAuth,
+	})
+
+	httpServer := &http.Server{
+		Addr:              addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	tlsCert := strings.TrimSpace(os.Getenv("CGC_TLS_CERT_FILE"))
+	tlsKey := strings.TrimSpace(os.Getenv("CGC_TLS_KEY_FILE"))
+	tlsClientCA := strings.TrimSpace(os.Getenv("CGC_TLS_CLIENT_CA_FILE"))
+
+	if tlsClientCA != "" {
+		caPEM, err := os.ReadFile(tlsClientCA)
+		if err != nil {
+			logger.Error("failed to read mTLS client CA", "path", tlsClientCA, "error", err)
+			os.Exit(1)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caPEM) {
+			logger.Error("failed to parse mTLS client CA PEM", "path", tlsClientCA)
+			os.Exit(1)
+		}
+		httpServer.TLSConfig = &tls.Config{
+			MinVersion: tls.VersionTLS13,
+			ClientCAs:  pool,
+			ClientAuth: tls.VerifyClientCertIfGiven,
+		}
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	go sweeper.Start(ctx)
+
+	errCh := make(chan error, 1)
+	go func() {
+		logger.Info("cgc control-plane starting",
+			"addr", addr,
+			"tls_enabled", tlsCert != "" && tlsKey != "",
+			"mtls_ca_loaded", tlsClientCA != "",
+			"queue_size", queueSize,
+		)
+		if tlsCert != "" && tlsKey != "" {
+			errCh <- httpServer.ListenAndServeTLS(tlsCert, tlsKey)
+			return
+		}
+		errCh <- httpServer.ListenAndServe()
+	}()
+
+	select {
+	case <-ctx.Done():
+		logger.Info("shutdown signal received, draining connections")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := httpServer.Shutdown(shutdownCtx); err != nil {
+			logger.Error("graceful shutdown failed", "error", err)
+			os.Exit(1)
+		}
+		logger.Info("cgc control-plane stopped cleanly")
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("server exited with error", "error", err)
+			os.Exit(1)
+		}
+	}
+}
+
+func envOr(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func envIntOr(key string, fallback int) int {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return fallback
+}
