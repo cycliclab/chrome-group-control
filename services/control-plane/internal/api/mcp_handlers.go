@@ -148,8 +148,18 @@ func (s *Server) executeMCPTool(ctx context.Context, a actor, params mcpToolCall
 			GroupName:         args.GroupName,
 		})
 		if err != nil {
+			s.recordAudit(ctx, a, "update_node_config", args.NodeID, "DENIED", map[string]any{
+				"source": "mcp",
+				"reason": err.Error(),
+			})
 			return map[string]any{"error": err.Error()}, true
 		}
+		s.recordAudit(ctx, a, "update_node_config", args.NodeID, "ALLOWED", map[string]any{
+			"source":              "mcp",
+			"chrome_profile_dir":  updated.ChromeProfileDir,
+			"chrome_download_dir": updated.ChromeDownloadDir,
+			"group_name":          updated.GroupName,
+		})
 		return updated, false
 
 	case "fleet_get_artifact":

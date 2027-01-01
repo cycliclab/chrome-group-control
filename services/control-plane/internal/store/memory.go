@@ -59,8 +59,16 @@ func (m *MemoryStore) UpsertNode(_ context.Context, node model.Node) (model.Node
 
 	now := time.Now().UTC()
 	existing, exists := m.nodes[node.ID]
-	if exists && node.FenceToken < existing.FenceToken {
-		node.FenceToken = existing.FenceToken
+	if exists {
+		if node.FenceToken < existing.FenceToken {
+			node.FenceToken = existing.FenceToken
+		}
+		node.Role = existing.Role
+		node.ChromeProfileDir = existing.ChromeProfileDir
+		node.ChromeDownloadDir = existing.ChromeDownloadDir
+		if node.GroupName == "" {
+			node.GroupName = existing.GroupName
+		}
 	}
 	if node.FenceToken < 1 {
 		node.FenceToken = 1
@@ -304,6 +312,58 @@ func (m *MemoryStore) GetTask(_ context.Context, taskID string) (model.FleetTask
 	return cloneTask(task), nil
 }
 
+func (m *MemoryStore) ListTasks(_ context.Context, filter TaskListFilter) ([]model.FleetTask, string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	limit := filter.Limit
+	if limit <= 0 {
+		limit = DefaultTaskListLimit
+	}
+	if limit > MaxTaskListLimit {
+		limit = MaxTaskListLimit
+	}
+
+	candidates := make([]model.FleetTask, 0, len(m.tasks))
+	for _, task := range m.tasks {
+		if filter.NodeID != "" && task.NodeID != filter.NodeID {
+			continue
+		}
+		if filter.State != "" && task.State != filter.State {
+			continue
+		}
+		if filter.HasCursor {
+			if task.CreatedAt.After(filter.BeforeTime) {
+				continue
+			}
+			if task.CreatedAt.Equal(filter.BeforeTime) && task.ID >= filter.BeforeID {
+				continue
+			}
+		}
+		candidates = append(candidates, task)
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].CreatedAt.Equal(candidates[j].CreatedAt) {
+			return candidates[i].ID > candidates[j].ID
+		}
+		return candidates[i].CreatedAt.After(candidates[j].CreatedAt)
+	})
+
+	var nextCursor string
+	if len(candidates) > limit {
+		candidates = candidates[:limit]
+		last := candidates[limit-1]
+		nextCursor = EncodeTaskCursor(last.CreatedAt, last.ID)
+	}
+
+	out := make([]model.FleetTask, 0, len(candidates))
+	for _, t := range candidates {
+		out = append(out, cloneTask(t))
+	}
+	return out, nextCursor, nil
+}
+
 func (m *MemoryStore) ClaimQueuedTasks(_ context.Context, nodeID string, limit int) ([]model.FleetTask, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -382,7 +442,7 @@ func (m *MemoryStore) TransitionTask(
 		return model.FleetTask{}, ErrNodeNotFound
 	}
 
-	if fenceToken < node.FenceToken {
+	if fenceToken != node.FenceToken || fenceToken != task.FenceToken {
 		m.appendAuditLocked(model.AuditLog{
 			ActorRole: "worker",
 			ActorID:   nodeID,
@@ -390,9 +450,10 @@ func (m *MemoryStore) TransitionTask(
 			TargetID:  taskID,
 			Decision:  "DENIED",
 			Detail: mustJSON(map[string]any{
-				"reason":               "stale fence token",
+				"reason":               "stale or mismatched fence token",
 				"provided_fence_token": fenceToken,
-				"current_fence_token":  node.FenceToken,
+				"node_fence_token":     node.FenceToken,
+				"task_fence_token":     task.FenceToken,
 			}),
 			CreatedAt: now,
 		})
@@ -417,7 +478,6 @@ func (m *MemoryStore) TransitionTask(
 	}
 
 	task.State = nextState
-	task.FenceToken = fenceToken
 	if result != nil {
 		task.Result = cloneRaw(result)
 	}
@@ -467,6 +527,55 @@ func (m *MemoryStore) GetFrame(_ context.Context, nodeID string) (model.NodeFram
 		return model.NodeFrame{}, ErrFrameNotFound
 	}
 	return cloneFrame(frame), nil
+}
+
+func (m *MemoryStore) VerifyTaskFence(_ context.Context, taskID, nodeID string, fenceToken int64) error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	task, ok := m.tasks[taskID]
+	if !ok {
+		return ErrTaskNotFound
+	}
+	if task.NodeID != nodeID {
+		return ErrPermissionDenied
+	}
+	node, ok := m.nodes[nodeID]
+	if !ok {
+		return ErrNodeNotFound
+	}
+	if fenceToken != node.FenceToken || fenceToken != task.FenceToken {
+		return ErrStaleFenceToken
+	}
+	return nil
+}
+
+func (m *MemoryStore) SaveArtifactFenced(_ context.Context, artifact model.TaskArtifact, fenceToken int64) (model.TaskArtifact, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	task, ok := m.tasks[artifact.TaskID]
+	if !ok {
+		return model.TaskArtifact{}, ErrTaskNotFound
+	}
+	if artifact.NodeID != task.NodeID {
+		return model.TaskArtifact{}, ErrPermissionDenied
+	}
+	node, ok := m.nodes[artifact.NodeID]
+	if !ok {
+		return model.TaskArtifact{}, ErrNodeNotFound
+	}
+	if fenceToken != node.FenceToken || fenceToken != task.FenceToken {
+		return model.TaskArtifact{}, ErrStaleFenceToken
+	}
+	if artifact.ID == "" {
+		artifact.ID = generateID("art")
+	}
+	if artifact.UploadedAt.IsZero() {
+		artifact.UploadedAt = time.Now().UTC()
+	}
+	m.artifacts[artifact.TaskID] = append(m.artifacts[artifact.TaskID], artifact)
+	return artifact, nil
 }
 
 func (m *MemoryStore) SaveArtifact(_ context.Context, artifact model.TaskArtifact) (model.TaskArtifact, error) {

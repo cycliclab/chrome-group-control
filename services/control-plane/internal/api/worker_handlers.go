@@ -20,6 +20,11 @@ import (
 	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/store"
 )
 
+const (
+	defaultLeaseMaxClaim = 8
+	capLeaseMaxClaim     = 32
+)
+
 type workerLeaseRequest struct {
 	Hostname         string `json:"hostname"`
 	TailscaleTag     string `json:"tailscale_tag"`
@@ -29,6 +34,7 @@ type workerLeaseRequest struct {
 	GroupName        string `json:"group_name"`
 	HolderID         string `json:"holder_id"`
 	LeaseDurationSec int    `json:"lease_duration_sec"`
+	MaxClaim         *int   `json:"max_claim,omitempty"`
 }
 
 func (s *Server) handleWorkerLease(w http.ResponseWriter, r *http.Request, a actor) {
@@ -49,10 +55,34 @@ func (s *Server) handleWorkerLease(w http.ResponseWriter, r *http.Request, a act
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "BAD_REQUEST", "message": "invalid JSON body"})
 		return
 	}
-	role := req.Role
-	if role != model.NodeRoleControllerLocal {
-		role = model.NodeRoleWorker
+	reqRole := strings.TrimSpace(req.Role)
+	if reqRole != "" && reqRole != model.NodeRoleWorker {
+		s.recordAudit(r.Context(), a, "worker_renew_lease", nodeID, "DENIED", map[string]any{
+			"reason":         "worker cannot self-assign privileged node role",
+			"requested_role": reqRole,
+		})
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"error":   "PERMISSION_DENIED",
+			"message": "worker role cannot be escalated via lease request",
+		})
+		return
 	}
+
+	maxClaim := defaultLeaseMaxClaim
+	if req.MaxClaim != nil {
+		if *req.MaxClaim < 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error":   "BAD_REQUEST",
+				"message": "max_claim must be >= 0",
+			})
+			return
+		}
+		maxClaim = *req.MaxClaim
+		if maxClaim > capLeaseMaxClaim {
+			maxClaim = capLeaseMaxClaim
+		}
+	}
+
 	hostname := req.Hostname
 	if hostname == "" {
 		hostname = nodeID
@@ -66,7 +96,7 @@ func (s *Server) handleWorkerLease(w http.ResponseWriter, r *http.Request, a act
 		ID:           nodeID,
 		Hostname:     hostname,
 		TailscaleTag: req.TailscaleTag,
-		Role:         role,
+		Role:         model.NodeRoleWorker,
 		Status:       model.NodeStatusOnline,
 		Width:        req.Width,
 		Height:       req.Height,
@@ -82,10 +112,16 @@ func (s *Server) handleWorkerLease(w http.ResponseWriter, r *http.Request, a act
 		return
 	}
 
-	claimed, err := s.store.ClaimQueuedTasks(r.Context(), nodeID, 8)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "INTERNAL_ERROR", "message": err.Error()})
-		return
+	claimed := []model.FleetTask{}
+	if maxClaim > 0 {
+		claimed, err = s.store.ClaimQueuedTasks(r.Context(), nodeID, maxClaim)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "INTERNAL_ERROR", "message": err.Error()})
+			return
+		}
+		if claimed == nil {
+			claimed = []model.FleetTask{}
+		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -265,8 +301,24 @@ func (s *Server) handleWorkerArtifactGrant(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "BAD_REQUEST", "message": "invalid JSON body"})
 		return
 	}
-	if req.FenceToken < task.FenceToken {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "STALE_FENCE_TOKEN", "message": store.ErrStaleFenceToken.Error()})
+	if err := s.store.VerifyTaskFence(r.Context(), taskID, a.ID, req.FenceToken); err != nil {
+		switch {
+		case errors.Is(err, store.ErrTaskNotFound):
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "TASK_NOT_FOUND", "message": err.Error()})
+		case errors.Is(err, store.ErrNodeNotFound):
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "NODE_NOT_FOUND", "message": err.Error()})
+		case errors.Is(err, store.ErrPermissionDenied):
+			s.recordAudit(r.Context(), a, "worker_artifact_grant", taskID, "DENIED", map[string]any{"reason": "cross-node artifact grant forbidden"})
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "PERMISSION_DENIED", "message": "cross-node artifact grant forbidden"})
+		case errors.Is(err, store.ErrStaleFenceToken):
+			s.recordAudit(r.Context(), a, "worker_artifact_grant", taskID, "DENIED", map[string]any{
+				"reason":   "stale or mismatched fence token",
+				"provided": req.FenceToken,
+			})
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "STALE_FENCE_TOKEN", "message": store.ErrStaleFenceToken.Error()})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "INTERNAL_ERROR", "message": err.Error()})
+		}
 		return
 	}
 	safeName, err := sanitizeFilename(req.Filename)
@@ -277,7 +329,7 @@ func (s *Server) handleWorkerArtifactGrant(w http.ResponseWriter, r *http.Reques
 
 	expiresAt := time.Now().UTC().Add(artifactGrantTTL)
 	expUnix := expiresAt.Unix()
-	sig := s.signArtifactGrant(taskID, a.ID, safeName, expUnix)
+	sig := s.signArtifactGrant(taskID, a.ID, safeName, req.FenceToken, expUnix)
 
 	base := strings.TrimRight(s.cfg.PublicBaseURL, "/")
 	if base == "" {
@@ -287,8 +339,8 @@ func (s *Server) handleWorkerArtifactGrant(w http.ResponseWriter, r *http.Reques
 		}
 		base = fmt.Sprintf("%s://%s", scheme, r.Host)
 	}
-	uploadURL := fmt.Sprintf("%s/api/v1/worker/tasks/%s/artifacts/%s?exp=%d&sig=%s",
-		base, url.PathEscape(taskID), url.PathEscape(safeName), expUnix, sig)
+	uploadURL := fmt.Sprintf("%s/api/v1/worker/tasks/%s/artifacts/%s?exp=%d&fence=%d&sig=%s",
+		base, url.PathEscape(taskID), url.PathEscape(safeName), expUnix, req.FenceToken, sig)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"upload_url": uploadURL,
@@ -325,15 +377,37 @@ func (s *Server) handleWorkerArtifactUpload(w http.ResponseWriter, r *http.Reque
 	}
 
 	expStr := r.URL.Query().Get("exp")
+	fenceStr := r.URL.Query().Get("fence")
 	sig := r.URL.Query().Get("sig")
 	expUnix, err := strconv.ParseInt(expStr, 10, 64)
-	if err != nil || sig == "" || time.Now().UTC().Unix() > expUnix {
+	fenceToken, fenceErr := strconv.ParseInt(fenceStr, 10, 64)
+	if err != nil || fenceErr != nil || sig == "" || time.Now().UTC().Unix() > expUnix {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "INVALID_OR_EXPIRED_GRANT", "message": "artifact upload grant is invalid or expired"})
 		return
 	}
-	expectedSig := s.signArtifactGrant(taskID, a.ID, safeName, expUnix)
+	expectedSig := s.signArtifactGrant(taskID, a.ID, safeName, fenceToken, expUnix)
 	if !hmac.Equal([]byte(sig), []byte(expectedSig)) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "INVALID_GRANT_SIGNATURE", "message": "artifact upload grant signature mismatch"})
+		return
+	}
+	if err := s.store.VerifyTaskFence(r.Context(), taskID, a.ID, fenceToken); err != nil {
+		switch {
+		case errors.Is(err, store.ErrTaskNotFound):
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "TASK_NOT_FOUND", "message": err.Error()})
+		case errors.Is(err, store.ErrNodeNotFound):
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "NODE_NOT_FOUND", "message": err.Error()})
+		case errors.Is(err, store.ErrPermissionDenied):
+			s.recordAudit(r.Context(), a, "worker_artifact_upload", taskID, "DENIED", map[string]any{"reason": "cross-node artifact upload forbidden"})
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "PERMISSION_DENIED", "message": "cross-node artifact upload forbidden"})
+		case errors.Is(err, store.ErrStaleFenceToken):
+			s.recordAudit(r.Context(), a, "worker_artifact_upload", taskID, "DENIED", map[string]any{
+				"reason":   "stale or mismatched fence token",
+				"provided": fenceToken,
+			})
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "STALE_FENCE_TOKEN", "message": store.ErrStaleFenceToken.Error()})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "INTERNAL_ERROR", "message": err.Error()})
+		}
 		return
 	}
 
@@ -359,24 +433,40 @@ func (s *Server) handleWorkerArtifactUpload(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
-	saved, err := s.store.SaveArtifact(r.Context(), model.TaskArtifact{
+	saved, err := s.store.SaveArtifactFenced(r.Context(), model.TaskArtifact{
 		TaskID:     taskID,
 		NodeID:     a.ID,
 		Filename:   safeName,
 		StorageKey: storageKey,
 		SizeBytes:  int64(len(payload)),
 		SHA256:     shaHex,
-	})
+	}, fenceToken)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "INTERNAL_ERROR", "message": err.Error()})
+		if s.cfg.ArtifactDir != "" {
+			_ = os.Remove(filepath.Join(s.cfg.ArtifactDir, taskID, safeName))
+		}
+		switch {
+		case errors.Is(err, store.ErrStaleFenceToken):
+			s.recordAudit(r.Context(), a, "worker_artifact_upload", taskID, "DENIED", map[string]any{
+				"reason":   "stale or mismatched fence token during save",
+				"provided": fenceToken,
+			})
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "STALE_FENCE_TOKEN", "message": store.ErrStaleFenceToken.Error()})
+		case errors.Is(err, store.ErrPermissionDenied):
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "PERMISSION_DENIED", "message": err.Error()})
+		case errors.Is(err, store.ErrTaskNotFound):
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "TASK_NOT_FOUND", "message": err.Error()})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "INTERNAL_ERROR", "message": err.Error()})
+		}
 		return
 	}
 	writeJSON(w, http.StatusCreated, saved)
 }
 
-func (s *Server) signArtifactGrant(taskID, nodeID, filename string, expUnix int64) string {
+func (s *Server) signArtifactGrant(taskID, nodeID, filename string, fenceToken, expUnix int64) string {
 	mac := hmac.New(sha256.New, s.cfg.ArtifactSecret)
-	_, _ = fmt.Fprintf(mac, "%s|%s|%s|%d", taskID, nodeID, filename, expUnix)
+	_, _ = fmt.Fprintf(mac, "%s|%s|%s|%d|%d", taskID, nodeID, filename, fenceToken, expUnix)
 	return hex.EncodeToString(mac.Sum(nil))
 }
 

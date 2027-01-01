@@ -238,6 +238,72 @@ func (s *Server) dispatchTasks(ctx context.Context, a actor, req createTasksRequ
 	}
 }
 
+func validTaskState(state model.TaskState) bool {
+	switch state {
+	case model.TaskQueued, model.TaskDispatched, model.TaskRunning, model.TaskVerifying,
+		model.TaskCompleted, model.TaskFailed, model.TaskExpired:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request, _ actor) {
+	q := r.URL.Query()
+	filter := store.TaskListFilter{
+		NodeID: strings.TrimSpace(q.Get("node_id")),
+		Limit:  store.DefaultTaskListLimit,
+	}
+
+	if rawState := strings.TrimSpace(q.Get("state")); rawState != "" {
+		st := model.TaskState(rawState)
+		if !validTaskState(st) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error":   "INVALID_QUERY",
+				"message": fmt.Sprintf("unsupported task state %q", rawState),
+			})
+			return
+		}
+		filter.State = st
+	}
+
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil || parsed <= 0 || parsed > store.MaxTaskListLimit {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error":   "INVALID_QUERY",
+				"message": fmt.Sprintf("limit must be an integer between 1 and %d", store.MaxTaskListLimit),
+			})
+			return
+		}
+		filter.Limit = parsed
+	}
+
+	if rawBefore := strings.TrimSpace(q.Get("before")); rawBefore != "" {
+		beforeTime, beforeID, err := store.DecodeTaskCursor(rawBefore)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error":   "INVALID_QUERY",
+				"message": "invalid before cursor",
+			})
+			return
+		}
+		filter.HasCursor = true
+		filter.BeforeTime = beforeTime
+		filter.BeforeID = beforeID
+	}
+
+	tasks, nextCursor, err := s.store.ListTasks(r.Context(), filter)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "INTERNAL_ERROR", "message": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"tasks":       tasks,
+		"next_cursor": nextCursor,
+	})
+}
+
 func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request, _ actor) {
 	taskID := r.PathValue("id")
 	task, err := s.store.GetTask(r.Context(), taskID)

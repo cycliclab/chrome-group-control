@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -10,6 +11,8 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -19,6 +22,16 @@ import (
 	"github.com/cycliclab/dsh-chrome-fleet/services/node-agent/internal/fencing"
 	"github.com/cycliclab/dsh-chrome-fleet/services/node-agent/internal/selkies"
 	"github.com/cycliclab/dsh-chrome-fleet/services/node-agent/internal/verify"
+)
+
+const (
+	defaultTaskQueueCap = 1
+	minTaskQueueCap     = 1
+	maxTaskQueueCap     = 4
+
+	maxReportAttempts  = 5
+	reportRetryBase    = 1 * time.Second
+	reportRetryMaxWall = 30 * time.Second
 )
 
 type taskAction struct {
@@ -31,6 +44,153 @@ type taskAction struct {
 	XNorm float64 `json:"x_norm,omitempty"`
 	YNorm float64 `json:"y_norm,omitempty"`
 	Key   string  `json:"key,omitempty"`
+}
+
+type controlPlaneAPI interface {
+	RenewLeaseWithOptions(ctx context.Context, maxClaim int) (*client.LeaseResponse, error)
+	ReportResult(ctx context.Context, taskID string, fenceToken int64, state string, result any, errorMessage string) error
+}
+
+type inputReleaser interface {
+	ReleaseAll(ctx context.Context, reason string) error
+}
+
+type taskExecutorFunc func(ctx context.Context, task client.Task)
+type sleepFunc func(ctx context.Context, d time.Duration) error
+
+type runnerConfig struct {
+	Logger        *slog.Logger
+	CP            controlPlaneAPI
+	Watchdog      inputReleaser
+	Guard         *fencing.Guard
+	ExecTask      taskExecutorFunc
+	SleepFn       sleepFunc
+	LeaseInterval time.Duration
+	QueueCap      int
+}
+
+type runner struct {
+	cfg           runnerConfig
+	taskCh        chan client.Task
+	activeWorkers atomic.Int32
+	wg            sync.WaitGroup
+}
+
+func newRunner(cfg runnerConfig) *runner {
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	if cfg.SleepFn == nil {
+		cfg.SleepFn = defaultSleep
+	}
+	if cfg.LeaseInterval <= 0 {
+		cfg.LeaseInterval = 5 * time.Second
+	}
+	cfg.QueueCap = clampInt(cfg.QueueCap, minTaskQueueCap, maxTaskQueueCap)
+	return &runner{
+		cfg:    cfg,
+		taskCh: make(chan client.Task, cfg.QueueCap),
+	}
+}
+
+func (r *runner) availableClaimSlots() int {
+	inFlight := len(r.taskCh) + int(r.activeWorkers.Load())
+	avail := cap(r.taskCh) - inFlight
+	if avail < 0 {
+		return 0
+	}
+	return avail
+}
+
+func (r *runner) Run(ctx context.Context) {
+	leaseCtx, cancelLease := context.WithCancel(ctx)
+	defer cancelLease()
+
+	r.wg.Add(2)
+	go r.taskWorker(ctx)
+	go r.leaseLoop(leaseCtx)
+
+	<-ctx.Done()
+	cancelLease()
+	r.wg.Wait()
+}
+
+func (r *runner) taskWorker(ctx context.Context) {
+	defer r.wg.Done()
+	for task := range r.taskCh {
+		if ctx.Err() != nil {
+			continue
+		}
+		r.activeWorkers.Add(1)
+		r.cfg.ExecTask(ctx, task)
+		r.activeWorkers.Add(-1)
+	}
+}
+
+func (r *runner) leaseLoop(ctx context.Context) {
+	defer r.wg.Done()
+	defer close(r.taskCh)
+
+	r.pollOnce(ctx)
+	ticker := time.NewTicker(r.cfg.LeaseInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			r.pollOnce(ctx)
+		}
+	}
+}
+
+func (r *runner) pollOnce(ctx context.Context) {
+	maxClaim := r.availableClaimSlots()
+	leaseResp, err := r.cfg.CP.RenewLeaseWithOptions(ctx, maxClaim)
+	if err != nil {
+		r.cfg.Logger.Warn("lease renewal failed; releasing held inputs", "error", err)
+		if r.cfg.Watchdog != nil {
+			_ = r.cfg.Watchdog.ReleaseAll(context.Background(), "lease_renewal_failed")
+		}
+		return
+	}
+	if err := r.cfg.Guard.ValidateAndAdvance(leaseResp.Lease.FenceToken); err != nil {
+		r.cfg.Logger.Warn("stale lease fence token ignored", "token", leaseResp.Lease.FenceToken, "error", err)
+		if r.cfg.Watchdog != nil {
+			_ = r.cfg.Watchdog.ReleaseAll(context.Background(), "stale_fence_token")
+		}
+		return
+	}
+
+	for _, task := range leaseResp.Tasks {
+		select {
+		case r.taskCh <- task:
+		default:
+			r.cfg.Logger.Error("task queue full; rejecting overflow task without blocking lease loop",
+				"task_id", task.ID,
+				"fence_token", task.FenceToken,
+				"queue_len", len(r.taskCh),
+				"queue_cap", cap(r.taskCh),
+			)
+			overflowTask := task
+			r.wg.Add(1)
+			go func() {
+				defer r.wg.Done()
+				_ = reportResultWithRetry(
+					context.Background(),
+					r.cfg.Logger,
+					r.cfg.CP,
+					r.cfg.SleepFn,
+					overflowTask.ID,
+					overflowTask.FenceToken,
+					"failed",
+					nil,
+					"local task queue full",
+				)
+			}()
+		}
+	}
 }
 
 func main() {
@@ -53,6 +213,7 @@ func main() {
 	height := envIntOr("CGC_VIEWPORT_HEIGHT", 1080)
 	leaseIntervalSec := envIntOr("CGC_LEASE_INTERVAL_SEC", 5)
 	leaseDurationSec := envIntOr("CGC_LEASE_DURATION_SEC", 45)
+	taskQueueCap := clampInt(envIntOr("CGC_TASK_QUEUE_CAP", defaultTaskQueueCap), minTaskQueueCap, maxTaskQueueCap)
 	allowDevAuth := strings.EqualFold(strings.TrimSpace(os.Getenv("CGC_DEV_AUTH_HEADERS")), "true")
 
 	selkiesClient, err := selkies.NewClient(selkiesURL, selkiesToken, nil)
@@ -106,49 +267,35 @@ func main() {
 		"holder_id", holderID,
 		"control_plane", cpURL,
 		"selkies", selkiesURL,
+		"task_queue_cap", taskQueueCap,
 	)
 
-	ticker := time.NewTicker(time.Duration(leaseIntervalSec) * time.Second)
-	defer ticker.Stop()
-
-	runPoll := func() {
-		leaseResp, err := cpClient.RenewLease(ctx)
-		if err != nil {
-			logger.Warn("lease renewal failed; releasing held inputs", "error", err)
-			_ = watchdog.ReleaseAll(context.Background(), "lease_renewal_failed")
-			return
-		}
-		if err := guard.ValidateAndAdvance(leaseResp.Lease.FenceToken); err != nil {
-			logger.Warn("stale lease fence token ignored", "token", leaseResp.Lease.FenceToken, "error", err)
-			_ = watchdog.ReleaseAll(context.Background(), "stale_fence_token")
-			return
-		}
-		for _, task := range leaseResp.Tasks {
-			executeTask(ctx, logger, task, guard, watchdog, chromeMgr, selkiesClient, cpClient, chrome.TaskConfig{
+	r := newRunner(runnerConfig{
+		Logger:        logger,
+		CP:            cpClient,
+		Watchdog:      watchdog,
+		Guard:         guard,
+		LeaseInterval: time.Duration(leaseIntervalSec) * time.Second,
+		QueueCap:      taskQueueCap,
+		ExecTask: func(taskCtx context.Context, task client.Task) {
+			executeTask(taskCtx, logger, task, guard, watchdog, chromeMgr, selkiesClient, cpClient, chrome.TaskConfig{
 				ProfileDir:      profileDir,
 				DownloadDir:     downloadDir,
 				AllowedPrefixes: allowedPrefixes,
 				Width:           width,
 				Height:          height,
 			})
-		}
-	}
+		},
+	})
 
-	runPoll()
-	for {
-		select {
-		case <-ctx.Done():
-			logger.Info("shutdown signal received; releasing inputs and stopping task-scoped Chrome")
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			_ = watchdog.ReleaseAll(shutdownCtx, "sigterm")
-			_ = chromeMgr.StopAll(shutdownCtx)
-			cancel()
-			logger.Info("cgc-node-agent stopped cleanly")
-			return
-		case <-ticker.C:
-			runPoll()
-		}
-	}
+	r.Run(ctx)
+
+	logger.Info("shutdown signal received; releasing inputs and stopping task-scoped Chrome")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	_ = watchdog.ReleaseAll(shutdownCtx, "sigterm")
+	_ = chromeMgr.StopAll(shutdownCtx)
+	cancel()
+	logger.Info("cgc-node-agent stopped cleanly")
 }
 
 func executeTask(
@@ -177,8 +324,9 @@ func executeTask(
 		logger.Warn("failed to report running state", "task_id", task.ID, "error", err)
 	}
 
+	reportCtx := context.WithoutCancel(ctx)
 	if err := chromeMgr.StartForTask(ctx, task.ID, cfg); err != nil {
-		_ = cpClient.ReportResult(ctx, task.ID, task.FenceToken, "failed", nil, err.Error())
+		_ = reportResultWithRetry(reportCtx, logger, cpClient, nil, task.ID, task.FenceToken, "failed", nil, err.Error())
 		return
 	}
 	defer func() {
@@ -196,7 +344,7 @@ func executeTask(
 			selkies.Point{X: targetX, Y: targetY},
 			cfg.Width, cfg.Height, 12,
 		); err != nil {
-			_ = cpClient.ReportResult(ctx, task.ID, task.FenceToken, "failed", nil, err.Error())
+			_ = reportResultWithRetry(reportCtx, logger, cpClient, nil, task.ID, task.FenceToken, "failed", nil, err.Error())
 			return
 		}
 	}
@@ -211,12 +359,12 @@ func executeTask(
 			}
 			art, err := verify.VerifyCompletion(ctx, spec, 200*time.Millisecond)
 			if err != nil {
-				_ = cpClient.ReportResult(ctx, task.ID, task.FenceToken, "failed", nil, err.Error())
+				_ = reportResultWithRetry(reportCtx, logger, cpClient, nil, task.ID, task.FenceToken, "failed", nil, err.Error())
 				return
 			}
 			uploaded, err := cpClient.UploadArtifactFile(ctx, task.ID, task.FenceToken, art.Path)
 			if err != nil {
-				_ = cpClient.ReportResult(ctx, task.ID, task.FenceToken, "failed", nil, err.Error())
+				_ = reportResultWithRetry(reportCtx, logger, cpClient, nil, task.ID, task.FenceToken, "failed", nil, err.Error())
 				return
 			}
 			resultPayload["artifact"] = uploaded.Filename
@@ -233,7 +381,7 @@ func executeTask(
 		}
 	}
 
-	reportResultWithRetry(ctx, logger, cpClient, task.ID, task.FenceToken, "completed", resultPayload, "")
+	_ = reportResultWithRetry(reportCtx, logger, cpClient, nil, task.ID, task.FenceToken, "completed", resultPayload, "")
 }
 
 func envOr(key, fallback string) string {
@@ -252,6 +400,16 @@ func envIntOr(key string, fallback int) int {
 	return fallback
 }
 
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
 func splitCSV(raw string) []string {
 	parts := strings.Split(raw, ",")
 	out := make([]string, 0, len(parts))
@@ -263,33 +421,65 @@ func splitCSV(raw string) []string {
 	return out
 }
 
+func defaultSleep(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func isConflictError(err error) bool {
+	if errors.Is(err, client.ErrConflict) {
+		return true
+	}
+	var httpErr *client.HTTPError
+	return errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusConflict
+}
+
 func reportResultWithRetry(
 	ctx context.Context,
 	logger *slog.Logger,
-	cpClient *client.Client,
+	cp controlPlaneAPI,
+	sleepFn sleepFunc,
 	taskID string,
 	fenceToken int64,
 	state string,
 	result map[string]any,
 	errMsg string,
-) {
-	backoff := 200 * time.Millisecond
-	for attempt := 1; attempt <= 3; attempt++ {
-		err := cpClient.ReportResult(ctx, taskID, fenceToken, state, result, errMsg)
+) error {
+	if sleepFn == nil {
+		sleepFn = defaultSleep
+	}
+	retryCtx, cancel := context.WithTimeout(ctx, reportRetryMaxWall)
+	defer cancel()
+
+	backoff := reportRetryBase
+	var lastErr error
+	for attempt := 1; attempt <= maxReportAttempts; attempt++ {
+		err := cp.ReportResult(retryCtx, taskID, fenceToken, state, result, errMsg)
 		if err == nil {
-			return
+			return nil
 		}
-		logger.Warn("failed to report task result", "task_id", taskID, "state", state, "attempt", attempt, "error", err)
-		if attempt < 3 {
-			timer := time.NewTimer(backoff)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-timer.C:
+		lastErr = err
+		if isConflictError(err) {
+			logger.Warn("aborting task result retry on HTTP 409 conflict",
+				"task_id", taskID, "fence_token", fenceToken, "state", state, "attempt", attempt, "error", err)
+			return err
+		}
+		logger.Warn("failed to report task result",
+			"task_id", taskID, "fence_token", fenceToken, "state", state, "attempt", attempt, "error", err)
+		if attempt < maxReportAttempts {
+			if sErr := sleepFn(retryCtx, backoff); sErr != nil {
+				return sErr
 			}
 			backoff *= 2
 		}
 	}
-	logger.Error("exhausted retries reporting task result", "task_id", taskID, "state", state)
+	logger.Error("exhausted retries reporting task result",
+		"task_id", taskID, "fence_token", fenceToken, "state", state, "error", lastErr)
+	return lastErr
 }
