@@ -132,9 +132,9 @@ jobs:
             exit 1
           fi
           # Optimistic CAS update (version 1 -> 2) succeeds, stale version 1 affects 0 rows
-          NEW_VER=$(psql -h 127.0.0.1 -U cgc -d cgc_test -v ON_ERROR_STOP=1 -tAc "UPDATE canary_rollouts SET state = 'rolled_back', rolled_back_at = NOW(), record_version = record_version + 1, updated_at = NOW() WHERE id = 'ci-rollout-1' AND record_version = 1 RETURNING record_version;")
+          NEW_VER=$(psql -h 127.0.0.1 -U cgc -d cgc_test -v ON_ERROR_STOP=1 -qtAc "UPDATE canary_rollouts SET state = 'rolled_back', rolled_back_at = NOW(), record_version = record_version + 1, updated_at = NOW() WHERE id = 'ci-rollout-1' AND record_version = 1 RETURNING record_version;")
           test "${NEW_VER}" = "2"
-          STALE_OUT=$(psql -h 127.0.0.1 -U cgc -d cgc_test -v ON_ERROR_STOP=1 -tAc "UPDATE canary_rollouts SET state = 'baking', record_version = record_version + 1 WHERE id = 'ci-rollout-1' AND record_version = 1 RETURNING record_version;")
+          STALE_OUT=$(psql -h 127.0.0.1 -U cgc -d cgc_test -v ON_ERROR_STOP=1 -qtAc "UPDATE canary_rollouts SET state = 'baking', record_version = record_version + 1 WHERE id = 'ci-rollout-1' AND record_version = 1 RETURNING record_version;")
           test -z "${STALE_OUT}"
           ROLLED_COUNT=$(psql -h 127.0.0.1 -U cgc -d cgc_test -tAc "SELECT count(*) FROM canary_rollouts WHERE id = 'ci-rollout-1' AND state = 'rolled_back' AND record_version = 2;")
           echo "canary_rollouts verified count: ${ROLLED_COUNT}"
