@@ -72,12 +72,13 @@ class TestWave2ControlPlane(unittest.TestCase):
             "internal/store/memory.go",
             "internal/store/postgres.go",
             "internal/lease/sweeper.go",
-            "internal/gateway/hub.go",
+            "migrations/0003_slice_hardening.sql",
             "internal/api/server.go",
             "internal/api/server_test.go",
         ]
         for rel in expected_files:
             self.assertTrue((go_root / rel).is_file(), f"Missing Go source file: {rel}")
+        self.assertFalse((go_root / "internal" / "gateway").exists(), "Dead internal/gateway package must remain removed")
 
         go_mod = (go_root / "go.mod").read_text(encoding="utf-8")
         self.assertIn("module github.com/cycliclab/dsh-chrome-fleet/services/control-plane", go_mod)
