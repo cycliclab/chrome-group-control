@@ -1035,7 +1035,7 @@ func TestListTasksCursorPaginationAndMCPConfigAudit(t *testing.T) {
 	}
 
 	// Invalid query params -> 400 INVALID_QUERY
-	for _, badPath := range []string{"/api/v1/tasks?state=bogus", "/api/v1/tasks?limit=0", "/api/v1/tasks?before=!!!bad"} {
+	for _, badPath := range []string{"/api/v1/tasks?state=bogus", "/api/v1/tasks?limit=0", "/api/v1/tasks?limit=201", "/api/v1/tasks?before=!!!bad"} {
 		r := h.doReq(t, http.MethodGet, badPath, nil, operatorHeaders())
 		r.Body.Close()
 		if r.StatusCode != http.StatusBadRequest {

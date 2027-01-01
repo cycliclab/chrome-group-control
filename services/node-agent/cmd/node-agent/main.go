@@ -324,8 +324,9 @@ func executeTask(
 		logger.Warn("failed to report running state", "task_id", task.ID, "error", err)
 	}
 
+	reportCtx := context.WithoutCancel(ctx)
 	if err := chromeMgr.StartForTask(ctx, task.ID, cfg); err != nil {
-		_ = reportResultWithRetry(ctx, logger, cpClient, nil, task.ID, task.FenceToken, "failed", nil, err.Error())
+		_ = reportResultWithRetry(reportCtx, logger, cpClient, nil, task.ID, task.FenceToken, "failed", nil, err.Error())
 		return
 	}
 	defer func() {
@@ -343,7 +344,7 @@ func executeTask(
 			selkies.Point{X: targetX, Y: targetY},
 			cfg.Width, cfg.Height, 12,
 		); err != nil {
-			_ = reportResultWithRetry(ctx, logger, cpClient, nil, task.ID, task.FenceToken, "failed", nil, err.Error())
+			_ = reportResultWithRetry(reportCtx, logger, cpClient, nil, task.ID, task.FenceToken, "failed", nil, err.Error())
 			return
 		}
 	}
@@ -358,12 +359,12 @@ func executeTask(
 			}
 			art, err := verify.VerifyCompletion(ctx, spec, 200*time.Millisecond)
 			if err != nil {
-				_ = reportResultWithRetry(ctx, logger, cpClient, nil, task.ID, task.FenceToken, "failed", nil, err.Error())
+				_ = reportResultWithRetry(reportCtx, logger, cpClient, nil, task.ID, task.FenceToken, "failed", nil, err.Error())
 				return
 			}
 			uploaded, err := cpClient.UploadArtifactFile(ctx, task.ID, task.FenceToken, art.Path)
 			if err != nil {
-				_ = reportResultWithRetry(ctx, logger, cpClient, nil, task.ID, task.FenceToken, "failed", nil, err.Error())
+				_ = reportResultWithRetry(reportCtx, logger, cpClient, nil, task.ID, task.FenceToken, "failed", nil, err.Error())
 				return
 			}
 			resultPayload["artifact"] = uploaded.Filename
@@ -380,7 +381,7 @@ func executeTask(
 		}
 	}
 
-	_ = reportResultWithRetry(ctx, logger, cpClient, nil, task.ID, task.FenceToken, "completed", resultPayload, "")
+	_ = reportResultWithRetry(reportCtx, logger, cpClient, nil, task.ID, task.FenceToken, "completed", resultPayload, "")
 }
 
 func envOr(key, fallback string) string {

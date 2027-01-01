@@ -162,7 +162,7 @@ func (p *PostgresStore) RenewLease(ctx context.Context, nodeID, holderID string,
 	}
 
 	var fence int64
-	if err := tx.QueryRowContext(ctx, `SELECT fence_token FROM nodes WHERE id = $1 FOR UPDATE`, nodeID).Scan(&fence); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT fence_token FROM nodes WHERE id = $1 FOR SHARE FOR UPDATE`, nodeID).Scan(&fence); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return model.NodeLease{}, ErrNodeNotFound
 		}
@@ -575,6 +575,90 @@ func (p *PostgresStore) GetFrame(ctx context.Context, nodeID string) (model.Node
 		return model.NodeFrame{}, ErrFrameNotFound
 	}
 	return f, err
+}
+
+func (p *PostgresStore) VerifyTaskFence(ctx context.Context, taskID, nodeID string, fenceToken int64) error {
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var ownerNode string
+	var taskFence int64
+	if err := tx.QueryRowContext(ctx, `SELECT node_id, fence_token FROM fleet_tasks WHERE id = $1 FOR SHARE`, taskID).
+		Scan(&ownerNode, &taskFence); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrTaskNotFound
+		}
+		return err
+	}
+	if ownerNode != nodeID {
+		return ErrPermissionDenied
+	}
+
+	var nodeFence int64
+	if err := tx.QueryRowContext(ctx, `SELECT fence_token FROM nodes WHERE id = $1 FOR SHARE`, nodeID).
+		Scan(&nodeFence); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNodeNotFound
+		}
+		return err
+	}
+	if fenceToken != nodeFence || fenceToken != taskFence {
+		return ErrStaleFenceToken
+	}
+	return tx.Commit()
+}
+
+func (p *PostgresStore) SaveArtifactFenced(ctx context.Context, artifact model.TaskArtifact, fenceToken int64) (model.TaskArtifact, error) {
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.TaskArtifact{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var ownerNode string
+	var taskFence int64
+	if err := tx.QueryRowContext(ctx, `SELECT node_id, fence_token FROM fleet_tasks WHERE id = $1 FOR SHARE`, artifact.TaskID).
+		Scan(&ownerNode, &taskFence); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return model.TaskArtifact{}, ErrTaskNotFound
+		}
+		return model.TaskArtifact{}, err
+	}
+	if ownerNode != artifact.NodeID {
+		return model.TaskArtifact{}, ErrPermissionDenied
+	}
+
+	var nodeFence int64
+	if err := tx.QueryRowContext(ctx, `SELECT fence_token FROM nodes WHERE id = $1 FOR SHARE`, artifact.NodeID).
+		Scan(&nodeFence); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return model.TaskArtifact{}, ErrNodeNotFound
+		}
+		return model.TaskArtifact{}, err
+	}
+	if fenceToken != nodeFence || fenceToken != taskFence {
+		return model.TaskArtifact{}, ErrStaleFenceToken
+	}
+
+	if artifact.ID == "" {
+		artifact.ID = generateID("art")
+	}
+	const q = `
+INSERT INTO task_artifacts (id, task_id, node_id, filename, storage_key, size_bytes, sha256)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+RETURNING uploaded_at`
+	if err := tx.QueryRowContext(ctx, q,
+		artifact.ID, artifact.TaskID, artifact.NodeID, artifact.Filename, artifact.StorageKey, artifact.SizeBytes, artifact.SHA256,
+	).Scan(&artifact.UploadedAt); err != nil {
+		return model.TaskArtifact{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.TaskArtifact{}, err
+	}
+	return artifact, nil
 }
 
 func (p *PostgresStore) SaveArtifact(ctx context.Context, artifact model.TaskArtifact) (model.TaskArtifact, error) {

@@ -165,10 +165,12 @@ func TestOverflowTaskReportedFailedWithoutBlockingLeaseLoop(t *testing.T) {
 	cp.renewFn = func(_ int) (*client.LeaseResponse, error) {
 		var tasks []client.Task
 		once.Do(func() {
-			// Server ignores max_claim=1 and returns 2 tasks while QueueCap=1.
+			// Server ignores max_claim=1 and returns 3 tasks while QueueCap=1 and 1 worker,
+			// guaranteeing at least one task overflows regardless of worker scheduling.
 			tasks = []client.Task{
 				{ID: "t1", NodeID: "n1", FenceToken: 1},
-				{ID: "t2-overflow", NodeID: "n1", FenceToken: 1},
+				{ID: "t2", NodeID: "n1", FenceToken: 1},
+				{ID: "t3-overflow", NodeID: "n1", FenceToken: 1},
 			}
 		})
 		return &client.LeaseResponse{Lease: client.Lease{FenceToken: 1}, Tasks: tasks}, nil
@@ -197,7 +199,7 @@ func TestOverflowTaskReportedFailedWithoutBlockingLeaseLoop(t *testing.T) {
 
 	select {
 	case call := <-notify:
-		if call.taskID != "t2-overflow" || call.state != "failed" {
+		if (call.taskID != "t2" && call.taskID != "t3-overflow") || call.state != "failed" {
 			t.Fatalf("unexpected overflow report: %+v", call)
 		}
 	case <-time.After(2 * time.Second):
@@ -311,6 +313,28 @@ func TestReportResultWithRetry5xxFailedAnd409Abort(t *testing.T) {
 		err = c.ReportResult(context.Background(), "task-w", 4, "failed", nil, "stale")
 		if !errors.Is(err, client.ErrConflict) {
 			t.Fatalf("expected ReportResult 409 to unwrap to client.ErrConflict, got %v", err)
+		}
+	})
+
+	t.Run("detached shutdown context still delivers terminal report", func(t *testing.T) {
+		parentCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		cp := &fakeCP{
+			reportErrFn: func(_ int) error { return nil },
+		}
+		err := reportResultWithRetry(
+			context.WithoutCancel(parentCtx),
+			discardLogger(),
+			cp,
+			func(_ context.Context, _ time.Duration) error { return nil },
+			"task-shutdown", 7, "completed", map[string]any{"status": "ok"}, "",
+		)
+		if err != nil {
+			t.Fatalf("expected terminal report to succeed with WithoutCancel, got %v", err)
+		}
+		if len(cp.reportCalls) != 1 || cp.reportCalls[0].state != "completed" {
+			t.Fatalf("unexpected reportCalls: %+v", cp.reportCalls)
 		}
 	})
 }

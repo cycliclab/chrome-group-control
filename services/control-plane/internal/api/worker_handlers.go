@@ -301,23 +301,24 @@ func (s *Server) handleWorkerArtifactGrant(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "BAD_REQUEST", "message": "invalid JSON body"})
 		return
 	}
-	node, err := s.store.GetNode(r.Context(), a.ID)
-	if err != nil {
-		if errors.Is(err, store.ErrNodeNotFound) {
+	if err := s.store.VerifyTaskFence(r.Context(), taskID, a.ID, req.FenceToken); err != nil {
+		switch {
+		case errors.Is(err, store.ErrTaskNotFound):
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "TASK_NOT_FOUND", "message": err.Error()})
+		case errors.Is(err, store.ErrNodeNotFound):
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "NODE_NOT_FOUND", "message": err.Error()})
-			return
+		case errors.Is(err, store.ErrPermissionDenied):
+			s.recordAudit(r.Context(), a, "worker_artifact_grant", taskID, "DENIED", map[string]any{"reason": "cross-node artifact grant forbidden"})
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "PERMISSION_DENIED", "message": "cross-node artifact grant forbidden"})
+		case errors.Is(err, store.ErrStaleFenceToken):
+			s.recordAudit(r.Context(), a, "worker_artifact_grant", taskID, "DENIED", map[string]any{
+				"reason":   "stale or mismatched fence token",
+				"provided": req.FenceToken,
+			})
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "STALE_FENCE_TOKEN", "message": store.ErrStaleFenceToken.Error()})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "INTERNAL_ERROR", "message": err.Error()})
 		}
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "INTERNAL_ERROR", "message": err.Error()})
-		return
-	}
-	if req.FenceToken != node.FenceToken || req.FenceToken != task.FenceToken {
-		s.recordAudit(r.Context(), a, "worker_artifact_grant", taskID, "DENIED", map[string]any{
-			"reason":           "stale or mismatched fence token",
-			"provided":         req.FenceToken,
-			"node_fence_token": node.FenceToken,
-			"task_fence_token": task.FenceToken,
-		})
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "STALE_FENCE_TOKEN", "message": store.ErrStaleFenceToken.Error()})
 		return
 	}
 	safeName, err := sanitizeFilename(req.Filename)
@@ -389,23 +390,24 @@ func (s *Server) handleWorkerArtifactUpload(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "INVALID_GRANT_SIGNATURE", "message": "artifact upload grant signature mismatch"})
 		return
 	}
-	node, err := s.store.GetNode(r.Context(), a.ID)
-	if err != nil {
-		if errors.Is(err, store.ErrNodeNotFound) {
+	if err := s.store.VerifyTaskFence(r.Context(), taskID, a.ID, fenceToken); err != nil {
+		switch {
+		case errors.Is(err, store.ErrTaskNotFound):
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "TASK_NOT_FOUND", "message": err.Error()})
+		case errors.Is(err, store.ErrNodeNotFound):
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "NODE_NOT_FOUND", "message": err.Error()})
-			return
+		case errors.Is(err, store.ErrPermissionDenied):
+			s.recordAudit(r.Context(), a, "worker_artifact_upload", taskID, "DENIED", map[string]any{"reason": "cross-node artifact upload forbidden"})
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "PERMISSION_DENIED", "message": "cross-node artifact upload forbidden"})
+		case errors.Is(err, store.ErrStaleFenceToken):
+			s.recordAudit(r.Context(), a, "worker_artifact_upload", taskID, "DENIED", map[string]any{
+				"reason":   "stale or mismatched fence token",
+				"provided": fenceToken,
+			})
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "STALE_FENCE_TOKEN", "message": store.ErrStaleFenceToken.Error()})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "INTERNAL_ERROR", "message": err.Error()})
 		}
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "INTERNAL_ERROR", "message": err.Error()})
-		return
-	}
-	if fenceToken != node.FenceToken || fenceToken != task.FenceToken {
-		s.recordAudit(r.Context(), a, "worker_artifact_upload", taskID, "DENIED", map[string]any{
-			"reason":           "stale or mismatched fence token",
-			"provided":         fenceToken,
-			"node_fence_token": node.FenceToken,
-			"task_fence_token": task.FenceToken,
-		})
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "STALE_FENCE_TOKEN", "message": store.ErrStaleFenceToken.Error()})
 		return
 	}
 
@@ -431,16 +433,32 @@ func (s *Server) handleWorkerArtifactUpload(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
-	saved, err := s.store.SaveArtifact(r.Context(), model.TaskArtifact{
+	saved, err := s.store.SaveArtifactFenced(r.Context(), model.TaskArtifact{
 		TaskID:     taskID,
 		NodeID:     a.ID,
 		Filename:   safeName,
 		StorageKey: storageKey,
 		SizeBytes:  int64(len(payload)),
 		SHA256:     shaHex,
-	})
+	}, fenceToken)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "INTERNAL_ERROR", "message": err.Error()})
+		if s.cfg.ArtifactDir != "" {
+			_ = os.Remove(filepath.Join(s.cfg.ArtifactDir, taskID, safeName))
+		}
+		switch {
+		case errors.Is(err, store.ErrStaleFenceToken):
+			s.recordAudit(r.Context(), a, "worker_artifact_upload", taskID, "DENIED", map[string]any{
+				"reason":   "stale or mismatched fence token during save",
+				"provided": fenceToken,
+			})
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "STALE_FENCE_TOKEN", "message": store.ErrStaleFenceToken.Error()})
+		case errors.Is(err, store.ErrPermissionDenied):
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "PERMISSION_DENIED", "message": err.Error()})
+		case errors.Is(err, store.ErrTaskNotFound):
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "TASK_NOT_FOUND", "message": err.Error()})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "INTERNAL_ERROR", "message": err.Error()})
+		}
 		return
 	}
 	writeJSON(w, http.StatusCreated, saved)

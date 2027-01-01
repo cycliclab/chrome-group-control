@@ -269,15 +269,12 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request, _ actor
 
 	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
 		parsed, err := strconv.Atoi(rawLimit)
-		if err != nil || parsed <= 0 {
+		if err != nil || parsed <= 0 || parsed > store.MaxTaskListLimit {
 			writeJSON(w, http.StatusBadRequest, map[string]any{
 				"error":   "INVALID_QUERY",
-				"message": "limit must be a positive integer",
+				"message": fmt.Sprintf("limit must be an integer between 1 and %d", store.MaxTaskListLimit),
 			})
 			return
-		}
-		if parsed > store.MaxTaskListLimit {
-			parsed = store.MaxTaskListLimit
 		}
 		filter.Limit = parsed
 	}

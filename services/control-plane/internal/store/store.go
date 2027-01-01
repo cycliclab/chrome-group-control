@@ -81,7 +81,9 @@ type Store interface {
 	TransitionTask(ctx context.Context, taskID, nodeID string, fenceToken int64, nextState model.TaskState, result json.RawMessage, errMsg string) (model.FleetTask, error)
 	SaveFrame(ctx context.Context, nodeID string, contentType string, payload []byte) (model.NodeFrame, error)
 	GetFrame(ctx context.Context, nodeID string) (model.NodeFrame, error)
+	VerifyTaskFence(ctx context.Context, taskID, nodeID string, fenceToken int64) error
 	SaveArtifact(ctx context.Context, artifact model.TaskArtifact) (model.TaskArtifact, error)
+	SaveArtifactFenced(ctx context.Context, artifact model.TaskArtifact, fenceToken int64) (model.TaskArtifact, error)
 	ListTaskArtifacts(ctx context.Context, taskID string) ([]model.TaskArtifact, error)
 	GetSettings(ctx context.Context) (model.FleetSettings, error)
 	UpdateSettings(ctx context.Context, settings model.FleetSettings) (model.FleetSettings, error)

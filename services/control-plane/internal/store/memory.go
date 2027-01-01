@@ -529,6 +529,55 @@ func (m *MemoryStore) GetFrame(_ context.Context, nodeID string) (model.NodeFram
 	return cloneFrame(frame), nil
 }
 
+func (m *MemoryStore) VerifyTaskFence(_ context.Context, taskID, nodeID string, fenceToken int64) error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	task, ok := m.tasks[taskID]
+	if !ok {
+		return ErrTaskNotFound
+	}
+	if task.NodeID != nodeID {
+		return ErrPermissionDenied
+	}
+	node, ok := m.nodes[nodeID]
+	if !ok {
+		return ErrNodeNotFound
+	}
+	if fenceToken != node.FenceToken || fenceToken != task.FenceToken {
+		return ErrStaleFenceToken
+	}
+	return nil
+}
+
+func (m *MemoryStore) SaveArtifactFenced(_ context.Context, artifact model.TaskArtifact, fenceToken int64) (model.TaskArtifact, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	task, ok := m.tasks[artifact.TaskID]
+	if !ok {
+		return model.TaskArtifact{}, ErrTaskNotFound
+	}
+	if artifact.NodeID != task.NodeID {
+		return model.TaskArtifact{}, ErrPermissionDenied
+	}
+	node, ok := m.nodes[artifact.NodeID]
+	if !ok {
+		return model.TaskArtifact{}, ErrNodeNotFound
+	}
+	if fenceToken != node.FenceToken || fenceToken != task.FenceToken {
+		return model.TaskArtifact{}, ErrStaleFenceToken
+	}
+	if artifact.ID == "" {
+		artifact.ID = generateID("art")
+	}
+	if artifact.UploadedAt.IsZero() {
+		artifact.UploadedAt = time.Now().UTC()
+	}
+	m.artifacts[artifact.TaskID] = append(m.artifacts[artifact.TaskID], artifact)
+	return artifact, nil
+}
+
 func (m *MemoryStore) SaveArtifact(_ context.Context, artifact model.TaskArtifact) (model.TaskArtifact, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
