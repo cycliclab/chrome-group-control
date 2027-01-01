@@ -427,6 +427,11 @@ func TestValidateTaskPathsRejectsOutOfBoundsWatchDir(t *testing.T) {
 		t.Fatalf("expected symlink-escaping watch_dir to fail validation")
 	}
 
+	malformedSpec := json.RawMessage(`{"watch_dir":`)
+	if _, _, _, err := validateTaskPaths(cfg, malformedSpec); err == nil {
+		t.Fatalf("expected malformed completion_spec JSON to fail closed")
+	}
+
 	goodWatch := filepath.Join(jail, "download", "task1")
 	goodSpec := json.RawMessage(`{"watch_dir":"` + goodWatch + `","glob":"*.pdf"}`)
 	_, spec, hasSpec, err := validateTaskPaths(cfg, goodSpec)

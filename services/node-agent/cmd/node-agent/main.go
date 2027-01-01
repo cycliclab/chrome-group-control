@@ -444,25 +444,22 @@ func executeTask(
 	resultPayload := map[string]any{"status": "ok"}
 
 	if hasCompSpec && compSpec.WatchDir != "" && compSpec.Glob != "" {
-		spec := compSpec
-		if true {
-			if err := cpClient.ReportProgress(ctx, task.ID, task.FenceToken, "verifying"); err != nil {
-				logger.Warn("failed to report verifying state", "task_id", task.ID, "error", err)
-			}
-			art, err := verify.VerifyCompletion(ctx, spec, 200*time.Millisecond)
-			if err != nil {
-				_ = reportResultWithRetry(reportCtx, logger, cpClient, nil, task.ID, task.FenceToken, "failed", nil, err.Error())
-				return
-			}
-			uploaded, err := cpClient.UploadArtifactFile(ctx, task.ID, task.FenceToken, art.Path)
-			if err != nil {
-				_ = reportResultWithRetry(reportCtx, logger, cpClient, nil, task.ID, task.FenceToken, "failed", nil, err.Error())
-				return
-			}
-			resultPayload["artifact"] = uploaded.Filename
-			resultPayload["sha256"] = uploaded.SHA256
-			resultPayload["size_bytes"] = uploaded.SizeBytes
+		if err := cpClient.ReportProgress(ctx, task.ID, task.FenceToken, "verifying"); err != nil {
+			logger.Warn("failed to report verifying state", "task_id", task.ID, "error", err)
 		}
+		art, err := verify.VerifyCompletion(ctx, compSpec, 200*time.Millisecond)
+		if err != nil {
+			_ = reportResultWithRetry(reportCtx, logger, cpClient, nil, task.ID, task.FenceToken, "failed", nil, err.Error())
+			return
+		}
+		uploaded, err := cpClient.UploadArtifactFile(ctx, task.ID, task.FenceToken, art.Path)
+		if err != nil {
+			_ = reportResultWithRetry(reportCtx, logger, cpClient, nil, task.ID, task.FenceToken, "failed", nil, err.Error())
+			return
+		}
+		resultPayload["artifact"] = uploaded.Filename
+		resultPayload["sha256"] = uploaded.SHA256
+		resultPayload["size_bytes"] = uploaded.SizeBytes
 	}
 
 	if frame, err := selkiesClient.CaptureSingleFrameWebP(ctx); err != nil {
@@ -591,7 +588,10 @@ func validateTaskPaths(baseCfg chrome.TaskConfig, rawSpec json.RawMessage) (chro
 
 	var spec verify.CompletionSpec
 	if len(rawSpec) > 0 && string(rawSpec) != "null" {
-		if err := json.Unmarshal(rawSpec, &spec); err == nil && spec.WatchDir != "" {
+		if err := json.Unmarshal(rawSpec, &spec); err != nil {
+			return cfg, verify.CompletionSpec{}, false, fmt.Errorf("completion_spec: invalid JSON: %w", err)
+		}
+		if spec.WatchDir != "" {
 			cleanWatch, err := chrome.ValidateJailedPath(spec.WatchDir, cfg.AllowedPrefixes)
 			if err != nil {
 				return cfg, verify.CompletionSpec{}, false, fmt.Errorf("completion_spec.watch_dir: %w", err)
