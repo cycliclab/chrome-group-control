@@ -13,10 +13,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js 24
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
 
       - name: Setup Python 3
         uses: actions/setup-python@v5
@@ -31,16 +31,23 @@ jobs:
             services/control-plane/go.mod
             services/node-agent/go.mod
 
-      - name: Install dependencies
+      - name: Install root dependencies
         run: npm install --no-audit --no-fund
 
-      - name: TypeScript typecheck
-        run: npm run typecheck
+      - name: Install thin DSH plugin dependencies
+        working-directory: packages/dsh-plugin
+        run: npm install --no-audit --no-fund
+
+      - name: TypeScript typecheck (root + packages/dsh-plugin)
+        run: |
+          npm run typecheck
+          npm --prefix packages/dsh-plugin run typecheck
 
       - name: Run unit tests (Vitest + Python unittest)
         run: |
           python3 -c "import yaml" 2>/dev/null || python3 -m pip install --quiet "pyyaml==6.0.2"
           npm test
+          npm --prefix packages/dsh-plugin test
           python3 -m unittest discover -s tests -p "test_*.py" -v
 
       - name: Run Go Control Plane vet & race-enabled tests
@@ -58,8 +65,10 @@ jobs:
       - name: Lint Headscale HuJSON grants policy
         run: python3 scripts/lint-headscale-policy.py deploy/headscale/policy.hujson
 
-      - name: Build plugin
-        run: npm run build
+      - name: Build plugins (root + packages/dsh-plugin)
+        run: |
+          npm run build
+          npm --prefix packages/dsh-plugin run build
 
       - name: Run unified syntax, JSON/YAML & hygiene guardrails
         run: python3 scripts/verify-hygiene.py --require-dist

@@ -59,13 +59,13 @@ def iter_text_files(root_dir: Path, rel_paths: list[str], require_dist: bool = F
     for raw in rel_paths:
         p = root_dir / raw
         if not p.exists():
-            if raw == "dist":
+            if raw == "dist" or raw.endswith("/dist"):
                 if require_dist:
                     raise FileNotFoundError(
-                        "Required build output directory 'dist' does not exist (run `npm run build` first)."
+                        f"Required build output directory '{raw}' does not exist (run `npm run build` first)."
                     )
                 print(
-                    "WARNING: 'dist' not found; skipping compiled artifact scan (pass --require-dist to enforce).",
+                    f"WARNING: '{raw}' not found; skipping compiled artifact scan (pass --require-dist to enforce).",
                     file=sys.stderr,
                 )
                 continue
@@ -113,13 +113,28 @@ def check_shell_and_python_syntax(root_dir: Path = REPO_ROOT) -> None:
 
 def check_json_and_yaml(root_dir: Path = REPO_ROOT) -> None:
     json_paths = [root_dir / "package.json", root_dir / "tsconfig.json"]
+    dsh_plugin_dir = root_dir / "packages" / "dsh-plugin"
+    if dsh_plugin_dir.is_dir():
+        for rel in ("package.json", "tsconfig.json"):
+            candidate = dsh_plugin_dir / rel
+            if candidate.is_file():
+                json_paths.append(candidate)
+
     for jpath in json_paths:
         with jpath.open("r", encoding="utf-8") as fp:
             json.load(fp)
 
+    yaml_candidates = [root_dir / "cordis.patch.yml", root_dir / "openspec/config.yaml"]
+    if dsh_plugin_dir.is_dir():
+        if (dsh_plugin_dir / "cordis.patch.yml").is_file():
+            yaml_candidates.append(dsh_plugin_dir / "cordis.patch.yml")
+        yaml_candidates.extend(
+            discover_files_by_suffix(root_dir, ["packages/dsh-plugin/config"], (".yml", ".yaml"))
+        )
+
     yaml_paths = sorted(
         set(
-            [root_dir / "cordis.patch.yml", root_dir / "openspec/config.yaml"]
+            yaml_candidates
             + discover_files_by_suffix(root_dir, ["config", "deploy", ".github/workflows"], (".yml", ".yaml"))
         )
     )
@@ -148,9 +163,21 @@ def scan_line(rel: Path, idx: int, line: str, *, check_cdp: bool) -> list[str]:
 
 
 def check_hygiene(root_dir: Path = REPO_ROOT, require_dist: bool = False) -> list[str]:
+    scan_paths = ["dist", "src", "scripts", "deploy", "config", "cordis.patch.yml", "package.json"]
+    if (root_dir / "packages" / "dsh-plugin").is_dir():
+        scan_paths.extend(
+            [
+                "packages/dsh-plugin/dist",
+                "packages/dsh-plugin/src",
+                "packages/dsh-plugin/config",
+                "packages/dsh-plugin/cordis.patch.yml",
+                "packages/dsh-plugin/package.json",
+            ]
+        )
+
     code_files = iter_text_files(
         root_dir,
-        ["dist", "src", "scripts", "deploy", "config", "cordis.patch.yml", "package.json"],
+        scan_paths,
         require_dist=require_dist,
     )
     doc_files = iter_text_files(root_dir, ["README.md", "README.zh-CN.md", "CHANGELOG.md"], require_dist=False)
