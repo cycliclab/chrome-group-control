@@ -73,5 +73,8 @@ jobs:
           npm run build
           npm --prefix packages/dsh-plugin run build
 
+      - name: Audit @cycliclab/dsh-chrome-group-control npm tarball (<500 KB & cleanliness)
+        run: python3 scripts/verify-npm-tarball.py
+
       - name: Run unified syntax, JSON/YAML & hygiene guardrails
         run: python3 scripts/verify-hygiene.py --require-dist
