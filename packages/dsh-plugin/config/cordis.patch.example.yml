@@ -1,0 +1,13 @@
+# Example Cordis plugin configuration for @cycliclab/dsh-chrome-group-control (v2.0.0)
+# Only connection parameters live in DSH settings; all fleet inventory, node paths,
+# leases, and task state live exclusively in the Cloud Control Plane PostgreSQL DB.
+- insert:
+    - id: chrome-group-control
+      name: '@cycliclab/dsh-chrome-group-control'
+      config:
+        controlPlaneUrl: 'https://control-plane.tailnet.ts.net:8443'
+        # Prefer passing via environment variable or DSH secret field; never commit real tokens.
+        apiToken: '${CGC_API_TOKEN}'
+        requireBroadcastApproval: true
+        requestTimeoutMs: 15000
+        framePollIntervalMs: 3000

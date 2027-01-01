@@ -1,0 +1,3 @@
+- insert:
+    - id: chrome-group-control
+      name: '@cycliclab/dsh-chrome-group-control'

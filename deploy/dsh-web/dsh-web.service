@@ -1,0 +1,41 @@
+[Unit]
+Description=DeepSeek Harness (DSH 0.3.0-rc.4) Headless Web Thin Client
+Documentation=https://github.com/cycliclab/chrome-group-control
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dsh
+Group=dsh
+WorkingDirectory=/var/lib/dsh-web
+EnvironmentFile=/etc/cgc/dsh-web.env
+
+# Guardrail #16597: disable Workspace Changes on headless thin client
+Environment=DSH_WORKSPACE_CHANGES_ENABLED=false
+# Guardrail #14514: NO_PROXY without bracketed IPv6 [::1] for Python httpx stdio MCP compatibility
+Environment=NO_PROXY=localhost,127.0.0.1,::1,.ts.net
+Environment=no_proxy=localhost,127.0.0.1,::1,.ts.net
+# Cap V8 heap to prevent unbounded growth (mitigates #16511)
+Environment=NODE_OPTIONS=--max-old-space-size=1536
+
+ExecStart=/usr/bin/env pnpm exec dsh web --host ${DSH_WEB_HOST} --port ${DSH_WEB_PORT}
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+
+# Systemd memory guardrails (soft high watermark + hard ceiling)
+MemoryHigh=1536M
+MemoryMax=2048M
+
+# Security hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/dsh-web /var/log/dsh-web
+LockPersonality=yes
+RestrictRealtime=yes
+
+[Install]
+WantedBy=multi-user.target
