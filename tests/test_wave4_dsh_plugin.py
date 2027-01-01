@@ -62,7 +62,8 @@ class TestWave4DshPluginContract(unittest.TestCase):
 
         self.assertEqual(pkg["name"], "@cycliclab/dsh-chrome-group-control")
         self.assertEqual(pkg["type"], "module")
-        self.assertEqual(pkg["publishConfig"], {"access": "public", "provenance": True})
+        self.assertTrue(pkg.get("private"), "Plugin package must be private (no npm publishing)")
+        self.assertNotIn("publishConfig", pkg)
 
         self.assertEqual(
             pkg["engines"],
@@ -78,17 +79,6 @@ class TestWave4DshPluginContract(unittest.TestCase):
                 "react": "^19.0.0",
             },
         )
-
-        expected_files = [
-            "dist",
-            "cordis.patch.yml",
-            "config/cordis.patch.example.yml",
-            "README.md",
-            "README.zh-CN.md",
-            "LICENSE",
-            "CHANGELOG.md",
-        ]
-        self.assertEqual(pkg["files"], expected_files)
 
         exports = pkg["exports"]
         for key in (".", "./client", "./shared", "./package.json"):

@@ -1,11 +1,13 @@
 # `@cycliclab/dsh-chrome-group-control`
 
-面向 **Chrome Group Control v2** 的无状态 DeepSeek Harness（`@deepseek-ai/dsh@0.3.0-rc.4`）瘦客户端插件。
+面向 **Chrome Group Control v2** 的无状态 DeepSeek Harness（`@deepseek-ai/dsh@0.3.0-rc.4`）瘦客户端插件（私有仓库包，从源码本地构建加载）。
 
-## 30 秒快速安装
+## 本地构建与加载
 
 ```bash
-dsh plugin add @cycliclab/dsh-chrome-group-control@2.0.0
+npm --prefix packages/dsh-plugin install
+npm --prefix packages/dsh-plugin run build
+dsh plugin add ./packages/dsh-plugin
 ```
 
 在 `cordis.patch.yml`（或 DSH `Settings -> Plugins`）中仅配置两个连接字段：

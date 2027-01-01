@@ -1,21 +1,16 @@
 {
   "name": "@cycliclab/dsh-chrome-group-control",
   "version": "2.0.0",
+  "private": true,
   "description": "Stateless DeepSeek Harness (DSH 0.3.0-rc.4) thin client plugin for Chrome Group Control with static WebP node wall and in-wall fleet configuration.",
   "keywords": [
     "dsh-plugin",
-    "dsh-market",
-    "awesome-dsh-plugin",
     "deepseek-harness",
     "cordis",
     "chrome-group-control"
   ],
   "type": "module",
   "license": "MIT",
-  "publishConfig": {
-    "access": "public",
-    "provenance": true
-  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/cycliclab/chrome-group-control.git",
@@ -27,15 +22,6 @@
   },
   "main": "./dist/host/index.js",
   "types": "./dist/host/index.d.ts",
-  "files": [
-    "dist",
-    "cordis.patch.yml",
-    "config/cordis.patch.example.yml",
-    "README.md",
-    "README.zh-CN.md",
-    "LICENSE",
-    "CHANGELOG.md"
-  ],
   "exports": {
     ".": {
       "types": "./dist/host/index.d.ts",

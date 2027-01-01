@@ -1,11 +1,13 @@
 # `@cycliclab/dsh-chrome-group-control`
 
-Stateless DeepSeek Harness (`@deepseek-ai/dsh@0.3.0-rc.4`) thin client plugin for **Chrome Group Control v2**.
+Stateless DeepSeek Harness (`@deepseek-ai/dsh@0.3.0-rc.4`) thin client plugin for **Chrome Group Control v2** (private workspace package, installed from source).
 
-## 30-Second DSH Install
+## Local Install
 
 ```bash
-dsh plugin add @cycliclab/dsh-chrome-group-control@2.0.0
+npm --prefix packages/dsh-plugin install
+npm --prefix packages/dsh-plugin run build
+dsh plugin add ./packages/dsh-plugin
 ```
 
 Configure only two connection fields in `cordis.patch.yml` (or DSH `Settings -> Plugins`):
