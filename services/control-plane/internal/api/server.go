@@ -17,8 +17,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/canary"
 	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/gateway"
 	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/model"
 	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/store"
@@ -48,10 +50,12 @@ type Config struct {
 
 // Server exposes Operator REST, Worker REST, Artifact Upload, and Streamable HTTP MCP endpoints.
 type Server struct {
-	store store.Store
-	hub   *gateway.Hub
-	cfg   Config
-	mux   *http.ServeMux
+	store    store.Store
+	hub      *gateway.Hub
+	cfg      Config
+	mux      *http.ServeMux
+	canaryMu sync.RWMutex
+	rollouts map[string]*canary.Controller
 }
 
 type actor struct {
@@ -67,10 +71,11 @@ func NewServer(s store.Store, hub *gateway.Hub, cfg Config) *Server {
 		cfg.ArtifactSecret = secret
 	}
 	srv := &Server{
-		store: s,
-		hub:   hub,
-		cfg:   cfg,
-		mux:   http.NewServeMux(),
+		store:    s,
+		hub:      hub,
+		cfg:      cfg,
+		mux:      http.NewServeMux(),
+		rollouts: make(map[string]*canary.Controller),
 	}
 	srv.registerRoutes()
 	return srv
@@ -81,7 +86,7 @@ func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(HeaderProtocolVersion, model.ProtocolVersion)
 
-		if r.URL.Path != "/healthz" {
+		if r.URL.Path != "/healthz" && r.URL.Path != "/metrics" {
 			if clientVer := strings.TrimSpace(r.Header.Get(HeaderProtocolVersion)); clientVer != "" && clientVer != model.ProtocolVersion {
 				writeJSON(w, http.StatusUpgradeRequired, map[string]any{
 					"error":             "PROTOCOL_VERSION_MISMATCH",
@@ -98,6 +103,7 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
+	s.mux.HandleFunc("GET /metrics", s.handleMetrics)
 
 	// Operator REST routes
 	s.mux.HandleFunc("GET /api/v1/nodes", s.requireOperator(s.handleListNodes))
@@ -107,6 +113,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/settings", s.requireOperator(s.handleUpdateSettings))
 	s.mux.HandleFunc("POST /api/v1/tasks", s.requireOperator(s.handleCreateTasks))
 	s.mux.HandleFunc("GET /api/v1/tasks/{id}", s.requireOperator(s.handleGetTask))
+	s.mux.HandleFunc("GET /api/v1/tasks/{id}/artifacts/{filename}", s.requireOperator(s.handleDownloadTaskArtifact))
+	s.mux.HandleFunc("POST /api/v1/canary/rollouts", s.requireOperator(s.handleCreateCanaryRollout))
+	s.mux.HandleFunc("GET /api/v1/canary/rollouts/{id}", s.requireOperator(s.handleGetCanaryRollout))
+	s.mux.HandleFunc("POST /api/v1/canary/rollouts/{id}/evaluate", s.requireOperator(s.handleEvaluateCanaryRollout))
 	s.mux.HandleFunc("GET /api/v1/audit", s.requireOperator(s.handleListAudit))
 
 	// Standalone Streamable HTTP MCP route (Operator-only)

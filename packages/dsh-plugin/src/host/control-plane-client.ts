@@ -262,4 +262,44 @@ export class ControlPlaneClient {
     )
     return res.logs ?? []
   }
+
+  async downloadTaskArtifact(
+    taskId: string,
+    filename: string,
+  ): Promise<{ contentType: string; sha256?: string; data: Uint8Array }> {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs)
+    try {
+      const res = await this.fetchImpl(
+        `${this.baseUrl}/api/v1/tasks/${encodeURIComponent(taskId)}/artifacts/${encodeURIComponent(filename)}`,
+        {
+          method: 'GET',
+          headers: this.buildHeaders({ Accept: 'application/octet-stream' }),
+          signal: controller.signal,
+        },
+      )
+      this.checkProtocolHeader(res)
+      if (!res.ok) {
+        let parsed: Record<string, unknown> | undefined
+        try {
+          parsed = (await res.json()) as Record<string, unknown>
+        } catch {
+          // non-json error
+        }
+        throw new ControlPlaneApiError(
+          res.status,
+          typeof parsed?.error === 'string' ? parsed.error : `HTTP_${res.status}`,
+          typeof parsed?.message === 'string' ? parsed.message : `Failed to download artifact ${filename}`,
+          parsed,
+        )
+      }
+      return {
+        contentType: res.headers.get('content-type') ?? 'application/octet-stream',
+        sha256: res.headers.get('x-cgc-artifact-sha256') ?? undefined,
+        data: new Uint8Array(await res.arrayBuffer()),
+      }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
 }
