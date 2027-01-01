@@ -105,4 +105,17 @@ func TestMetricsAndCanaryAndArtifactDownloadEndpoints(t *testing.T) {
 	if artResp.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected 404 for missing artifact, got %d", artResp.StatusCode)
 	}
+
+	// 4. Reject unsafe taskID (path traversal attempt) cleanly.
+	badReq, _ := http.NewRequest(http.MethodGet, h.server.URL+"/api/v1/tasks/..%5Cetc/artifacts/report.zip", nil)
+	badReq.Header.Set("Authorization", "Bearer test-operator-secret")
+	badReq.Header.Set(api.HeaderProtocolVersion, model.ProtocolVersion)
+	badResp, err := client.Do(badReq)
+	if err != nil {
+		t.Fatalf("bad taskID request: %v", err)
+	}
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unsafe taskID, got %d", badResp.StatusCode)
+	}
 }
