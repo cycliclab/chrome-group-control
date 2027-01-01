@@ -122,7 +122,7 @@ func (m *MemoryStore) UpdateNodeConfig(_ context.Context, nodeID string, cfg mod
 				ActorID:   "store",
 				Action:    "node.config.update",
 				TargetID:  nodeID,
-				Decision:  "deny",
+				Decision:  "DENIED",
 				Detail:    mustJSON(map[string]string{"field": "chrome_profile_dir", "error": err.Error()}),
 				CreatedAt: time.Now().UTC(),
 			})
@@ -139,7 +139,7 @@ func (m *MemoryStore) UpdateNodeConfig(_ context.Context, nodeID string, cfg mod
 				ActorID:   "store",
 				Action:    "node.config.update",
 				TargetID:  nodeID,
-				Decision:  "deny",
+				Decision:  "DENIED",
 				Detail:    mustJSON(map[string]string{"field": "chrome_download_dir", "error": err.Error()}),
 				CreatedAt: time.Now().UTC(),
 			})
@@ -159,7 +159,7 @@ func (m *MemoryStore) UpdateNodeConfig(_ context.Context, nodeID string, cfg mod
 		ActorID:   "store",
 		Action:    "node.config.update",
 		TargetID:  nodeID,
-		Decision:  "allow",
+		Decision:  "ALLOWED",
 		Detail:    mustJSON(cfg),
 		CreatedAt: node.UpdatedAt,
 	})
@@ -242,7 +242,7 @@ func (m *MemoryStore) SweepExpiredLeases(_ context.Context, now time.Time) ([]st
 				ActorID:   "lease-sweeper",
 				Action:    "task.expire_on_lease_loss",
 				TargetID:  taskID,
-				Decision:  "allow",
+				Decision:  "ALLOWED",
 				Detail:    mustJSON(map[string]any{"node_id": nodeID, "reason": leaseExpiredReason}),
 				CreatedAt: now,
 			})
@@ -254,7 +254,7 @@ func (m *MemoryStore) SweepExpiredLeases(_ context.Context, now time.Time) ([]st
 			ActorID:   "lease-sweeper",
 			Action:    "node.lease.expired",
 			TargetID:  nodeID,
-			Decision:  "allow",
+			Decision:  "ALLOWED",
 			Detail: mustJSON(map[string]any{
 				"holder_id":       lease.HolderID,
 				"new_fence_token": node.FenceToken,
@@ -370,7 +370,7 @@ func (m *MemoryStore) TransitionTask(
 			ActorID:   nodeID,
 			Action:    "task.transition",
 			TargetID:  taskID,
-			Decision:  "deny",
+			Decision:  "DENIED",
 			Detail:    mustJSON(map[string]any{"reason": "node ownership mismatch", "owner_node": task.NodeID}),
 			CreatedAt: now,
 		})
@@ -388,7 +388,7 @@ func (m *MemoryStore) TransitionTask(
 			ActorID:   nodeID,
 			Action:    "task.transition",
 			TargetID:  taskID,
-			Decision:  "deny",
+			Decision:  "DENIED",
 			Detail: mustJSON(map[string]any{
 				"reason":               "stale fence token",
 				"provided_fence_token": fenceToken,
@@ -405,7 +405,7 @@ func (m *MemoryStore) TransitionTask(
 			ActorID:   nodeID,
 			Action:    "task.transition",
 			TargetID:  taskID,
-			Decision:  "deny",
+			Decision:  "DENIED",
 			Detail: mustJSON(map[string]any{
 				"reason":       "invalid state transition",
 				"from_state":   task.State,
@@ -514,15 +514,13 @@ func (m *MemoryStore) GetSettings(_ context.Context) (model.FleetSettings, error
 }
 
 func (m *MemoryStore) UpdateSettings(_ context.Context, settings model.FleetSettings) (model.FleetSettings, error) {
+	if err := model.ValidateFleetSettings(settings); err != nil {
+		return model.FleetSettings{}, fmt.Errorf("%w: %v", ErrInvalidSettings, err)
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if settings.DefaultTaskTimeoutSec <= 0 {
-		settings.DefaultTaskTimeoutSec = defaultTaskTimeoutSec
-	}
-	if len(settings.AllowedRootPrefixes) == 0 {
-		settings.AllowedRootPrefixes = []string{"/var/lib/cgc", "/home"}
-	}
 	settings.UpdatedAt = time.Now().UTC()
 	settings.AllowedRootPrefixes = append([]string(nil), settings.AllowedRootPrefixes...)
 	m.settings = settings

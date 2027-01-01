@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/gateway"
 	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/model"
 	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/store"
 )
@@ -41,10 +40,9 @@ type Config struct {
 
 // Server exposes Operator REST, Worker REST, Artifact Upload, and Streamable HTTP MCP endpoints.
 type Server struct {
-	store    store.Store
-	hub      *gateway.Hub
-	cfg      Config
-	mux      *http.ServeMux
+	store store.Store
+	cfg   Config
+	mux   *http.ServeMux
 }
 
 type actor struct {
@@ -53,29 +51,37 @@ type actor struct {
 }
 
 // NewServer creates a configured Server with all routes registered.
-func NewServer(s store.Store, hub *gateway.Hub, cfg Config) *Server {
+func NewServer(s store.Store, cfg Config) *Server {
 	if len(cfg.ArtifactSecret) == 0 {
 		secret := make([]byte, 32)
 		_, _ = rand.Read(secret)
 		cfg.ArtifactSecret = secret
 	}
 	srv := &Server{
-		store:    s,
-		hub:      hub,
-		cfg:      cfg,
-		mux:      http.NewServeMux(),
+		store: s,
+		cfg:   cfg,
+		mux:   http.NewServeMux(),
 	}
 	srv.registerRoutes()
 	return srv
 }
 
-// Handler returns the root http.Handler wrapped with protocol-version validation.
+// Handler returns the root http.Handler wrapped with mandatory protocol-version validation.
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(HeaderProtocolVersion, model.ProtocolVersion)
 
 		if r.URL.Path != "/healthz" && r.URL.Path != "/metrics" {
-			if clientVer := strings.TrimSpace(r.Header.Get(HeaderProtocolVersion)); clientVer != "" && clientVer != model.ProtocolVersion {
+			clientVer := strings.TrimSpace(r.Header.Get(HeaderProtocolVersion))
+			if clientVer == "" {
+				writeJSON(w, http.StatusBadRequest, map[string]any{
+					"error":             "PROTOCOL_VERSION_MISSING",
+					"message":           fmt.Sprintf("missing required header %s", HeaderProtocolVersion),
+					"supported_version": model.ProtocolVersion,
+				})
+				return
+			}
+			if clientVer != model.ProtocolVersion {
 				writeJSON(w, http.StatusUpgradeRequired, map[string]any{
 					"error":             "PROTOCOL_VERSION_MISMATCH",
 					"message":           fmt.Sprintf("unsupported protocol version %q", clientVer),
@@ -251,7 +257,6 @@ func writeTransitionError(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "INTERNAL_ERROR", "message": err.Error()})
 	}
 }
-
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")

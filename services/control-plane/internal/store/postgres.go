@@ -258,7 +258,7 @@ FOR UPDATE OF n SKIP LOCKED`
 		}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO audit_logs (actor_role, actor_id, action, target_id, decision, created_at)
-			 VALUES ('system', 'lease-sweeper', 'node.lease.expired', $1, 'allow', $2)`,
+			 VALUES ('system', 'lease-sweeper', 'node.lease.expired', $1, 'ALLOWED', $2)`,
 			nodeID, now,
 		); err != nil {
 			return nil, err
@@ -438,7 +438,7 @@ func (p *PostgresStore) TransitionTask(
 	if fenceToken < curFence {
 		_, _ = tx.ExecContext(ctx,
 			`INSERT INTO audit_logs (actor_role, actor_id, action, target_id, decision, detail_json)
-			 VALUES ('worker', $1, 'task.transition', $2, 'deny', $3)`,
+			 VALUES ('worker', $1, 'task.transition', $2, 'DENIED', $3)`,
 			nodeID, taskID, mustJSON(map[string]any{"reason": "stale fence token", "provided": fenceToken, "current": curFence}),
 		)
 		_ = tx.Commit()
@@ -547,8 +547,8 @@ func (p *PostgresStore) GetSettings(ctx context.Context) (model.FleetSettings, e
 }
 
 func (p *PostgresStore) UpdateSettings(ctx context.Context, settings model.FleetSettings) (model.FleetSettings, error) {
-	if settings.DefaultTaskTimeoutSec <= 0 {
-		settings.DefaultTaskTimeoutSec = defaultTaskTimeoutSec
+	if err := model.ValidateFleetSettings(settings); err != nil {
+		return model.FleetSettings{}, fmt.Errorf("%w: %v", ErrInvalidSettings, err)
 	}
 	prefixesRaw, err := json.Marshal(settings.AllowedRootPrefixes)
 	if err != nil {

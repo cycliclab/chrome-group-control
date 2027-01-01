@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/api"
-	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/gateway"
 	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/model"
 	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/store"
 )
@@ -27,8 +26,7 @@ func TestFiftyNodeSyntheticSoakAndWebPTurnaround(t *testing.T) {
 	)
 
 	st := store.NewMemoryStore()
-	hub := gateway.NewHub(16)
-	srv := api.NewServer(st, hub, api.Config{
+	srv := api.NewServer(st, api.Config{
 		OperatorToken:       opToken,
 		ArtifactSecret:      []byte("soak-test-hmac-secret-32-bytes!!"),
 		ArtifactDir:         t.TempDir(),

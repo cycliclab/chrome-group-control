@@ -18,25 +18,56 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 
 	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/api"
-	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/gateway"
 	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/lease"
 	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/store"
 )
+
+type startupConfig struct {
+	AllowDevAuth    bool
+	DatabaseURL     string
+	OperatorToken   string
+	TLSClientCAFile string
+}
+
+func validateStartupConfig(cfg startupConfig) error {
+	if cfg.AllowDevAuth {
+		return nil
+	}
+	if strings.TrimSpace(cfg.DatabaseURL) == "" {
+		return errors.New("fail-closed: CGC_DATABASE_URL is required when CGC_ALLOW_DEV_AUTH_HEADERS is not true")
+	}
+	if strings.TrimSpace(cfg.OperatorToken) == "" && strings.TrimSpace(cfg.TLSClientCAFile) == "" {
+		return errors.New("fail-closed: at least one auth source (CGC_OPERATOR_TOKEN or CGC_TLS_CLIENT_CA_FILE) is required when CGC_ALLOW_DEV_AUTH_HEADERS is not true")
+	}
+	return nil
+}
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
 
 	addr := envOr("CGC_LISTEN_ADDR", ":8443")
-	queueSize := envIntOr("CGC_NODE_QUEUE_SIZE", gateway.DefaultQueueSize)
 	sweepIntervalSec := envIntOr("CGC_LEASE_SWEEP_INTERVAL_SEC", 5)
 	artifactDir := envOr("CGC_ARTIFACT_DIR", "/var/lib/cgc/artifacts")
 	publicBaseURL := strings.TrimSpace(os.Getenv("CGC_PUBLIC_BASE_URL"))
 	operatorToken := strings.TrimSpace(os.Getenv("CGC_OPERATOR_TOKEN"))
 	artifactSecret := []byte(strings.TrimSpace(os.Getenv("CGC_ARTIFACT_SIGNING_SECRET")))
 	allowDevAuth := strings.EqualFold(strings.TrimSpace(os.Getenv("CGC_ALLOW_DEV_AUTH_HEADERS")), "true")
-
 	dbURL := strings.TrimSpace(os.Getenv("CGC_DATABASE_URL"))
+	tlsCert := strings.TrimSpace(os.Getenv("CGC_TLS_CERT_FILE"))
+	tlsKey := strings.TrimSpace(os.Getenv("CGC_TLS_KEY_FILE"))
+	tlsClientCA := strings.TrimSpace(os.Getenv("CGC_TLS_CLIENT_CA_FILE"))
+
+	if err := validateStartupConfig(startupConfig{
+		AllowDevAuth:    allowDevAuth,
+		DatabaseURL:     dbURL,
+		OperatorToken:   operatorToken,
+		TLSClientCAFile: tlsClientCA,
+	}); err != nil {
+		logger.Error("control-plane startup configuration rejected", "error", err)
+		os.Exit(1)
+	}
+
 	var st store.Store
 	if dbURL != "" {
 		db, err := sql.Open(envOr("CGC_DB_DRIVER", "pgx"), dbURL)
@@ -58,18 +89,13 @@ func main() {
 		st = store.NewPostgresStore(db)
 		logger.Info("using PostgreSQL persistent store")
 	} else {
-		if allowDevAuth {
-			logger.Warn("CGC_DATABASE_URL not set; using in-memory store (dev/test mode only)")
-		} else {
-			logger.Warn("CGC_DATABASE_URL not set; using ephemeral in-memory store (state will not persist across restarts)")
-		}
+		logger.Warn("CGC_DATABASE_URL not set; using in-memory store (dev/test mode only)")
 		st = store.NewMemoryStore()
 	}
 
-	hub := gateway.NewHub(queueSize)
 	sweeper := lease.NewSweeper(st, time.Duration(sweepIntervalSec)*time.Second)
 
-	srv := api.NewServer(st, hub, api.Config{
+	srv := api.NewServer(st, api.Config{
 		OperatorToken:       operatorToken,
 		ArtifactSecret:      artifactSecret,
 		ArtifactDir:         artifactDir,
@@ -83,10 +109,6 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
-
-	tlsCert := strings.TrimSpace(os.Getenv("CGC_TLS_CERT_FILE"))
-	tlsKey := strings.TrimSpace(os.Getenv("CGC_TLS_KEY_FILE"))
-	tlsClientCA := strings.TrimSpace(os.Getenv("CGC_TLS_CLIENT_CA_FILE"))
 
 	if tlsClientCA != "" {
 		caPEM, err := os.ReadFile(tlsClientCA)
@@ -117,7 +139,6 @@ func main() {
 			"addr", addr,
 			"tls_enabled", tlsCert != "" && tlsKey != "",
 			"mtls_ca_loaded", tlsClientCA != "",
-			"queue_size", queueSize,
 		)
 		if tlsCert != "" && tlsKey != "" {
 			errCh <- httpServer.ListenAndServeTLS(tlsCert, tlsKey)
