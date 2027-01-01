@@ -1,7 +1,11 @@
 /**
  * Shared protocol and UI contract types for @cycliclab/dsh-chrome-group-control.
- * Aligned strictly with services/control-plane/internal/model/types.go (v1).
+ * Aligned strictly with services/control-plane/internal/model/types.go (v1) and
+ * DeepSeek Harness (DSH 0.3.0-rc.5) / @deepseek-ai/cordis (~4.2.1).
  */
+import type { Context as CordisContext, LoggerMethod } from '@deepseek-ai/cordis'
+
+export type { CordisContext, LoggerMethod }
 
 export const CGC_PROTOCOL_HEADER = 'X-CGC-Protocol-Version' as const
 export const CGC_PROTOCOL_VERSION = '1' as const
@@ -173,14 +177,35 @@ export interface CordisServerService {
   route(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, handler: PluginRouteHandler): void
 }
 
+export interface CordisHostLogger {
+  info: LoggerMethod
+  warn: LoggerMethod
+  error: LoggerMethod
+  debug?: LoggerMethod
+}
+
 export interface CordisHostContext {
   server: CordisServerService
-  logger?: {
-    info: (msg: string, ...args: unknown[]) => void
-    warn: (msg: string, ...args: unknown[]) => void
-    error: (msg: string, ...args: unknown[]) => void
-  }
+  logger?: CordisHostLogger
 }
+
+/**
+ * Compile-time verification that a real `@deepseek-ai/cordis` Context augmented
+ * with DSH's `server` service is structurally assignable to `CordisHostContext`,
+ * and that DSH 0.3.0-rc.5 client UI peer/dev packages resolve cleanly.
+ */
+export type CordisRuntimeHostContext = CordisContext & { server: CordisServerService }
+type _RequireTrue<T extends true> = T
+type _AssertCordisHostCompat = _RequireTrue<
+  CordisRuntimeHostContext extends CordisHostContext ? true : false
+>
+type _AssertDshLayoutEntry = typeof import('@deepseek-ai/dsh-client-ui-layout').apply
+type _AssertDshSidebarEntry = typeof import('@deepseek-ai/dsh-client-ui-sidebar').apply
+type _AssertAllDshTypeChecks = [
+  _AssertCordisHostCompat,
+  _AssertDshLayoutEntry,
+  _AssertDshSidebarEntry,
+]
 
 export interface CordisSlotDescriptor {
   name: string
