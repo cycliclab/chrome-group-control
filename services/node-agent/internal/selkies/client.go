@@ -18,7 +18,7 @@ import (
 const (
 	defaultHTTPTimeout = 15 * time.Second
 	defaultBezierSteps = 12
-	maxFrameBytes      = 20 << 20 // 20 MiB hard cap for single-frame reads
+	maxFrameBytes      = 4 << 20 // 4 MiB hard cap for single-frame reads
 	maxErrorBodyBytes  = 4096
 )
 

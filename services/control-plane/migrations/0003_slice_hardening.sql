@@ -45,4 +45,12 @@ CREATE INDEX IF NOT EXISTS idx_fleet_tasks_list
 CREATE INDEX IF NOT EXISTS idx_fleet_tasks_node_state_created
     ON fleet_tasks (node_id, state, created_at DESC);
 
+-- Slice S3: unify default_task_timeout_sec default to 120s (preserve operator overrides != 600).
+ALTER TABLE fleet_settings
+    ALTER COLUMN default_task_timeout_sec SET DEFAULT 120;
+
+UPDATE fleet_settings
+SET default_task_timeout_sec = 120
+WHERE id = 1 AND default_task_timeout_sec = 600;
+
 COMMIT;

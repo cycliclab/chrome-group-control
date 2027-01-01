@@ -428,3 +428,34 @@ func TestDeadmanWatchdogX11KeysymNormalizationAndTimeoutRelease(t *testing.T) {
 		t.Fatalf("expected Control_R to release Control_L, got %v", modsAfter)
 	}
 }
+
+func TestSelkiesFrameCapRejectsOver4MiB(t *testing.T) {
+	var serveSize int
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/frame" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "image/webp")
+		_, _ = w.Write(bytes.Repeat([]byte("W"), serveSize))
+	}))
+	defer ts.Close()
+
+	sc, err := selkies.NewClient(ts.URL, "", ts.Client())
+	if err != nil {
+		t.Fatalf("new selkies client: %v", err)
+	}
+
+	// Exact 4 MiB succeeds.
+	serveSize = 4 << 20
+	frame, err := sc.CaptureSingleFrameWebP(context.Background())
+	if err != nil || len(frame) != 4<<20 {
+		t.Fatalf("expected exact 4 MiB frame to succeed, got len=%d err=%v", len(frame), err)
+	}
+
+	// 4 MiB + 1 byte rejected.
+	serveSize = (4 << 20) + 1
+	if _, err := sc.CaptureSingleFrameWebP(context.Background()); err == nil {
+		t.Fatalf("expected > 4 MiB frame to be rejected")
+	}
+}

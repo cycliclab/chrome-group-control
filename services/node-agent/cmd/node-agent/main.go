@@ -30,9 +30,10 @@ const (
 	minTaskQueueCap     = 1
 	maxTaskQueueCap     = 4
 
-	maxReportAttempts  = 5
-	reportRetryBase    = 1 * time.Second
-	reportRetryMaxWall = 30 * time.Second
+	maxReportAttempts     = 5
+	reportRetryBase       = 1 * time.Second
+	reportRetryMaxWall    = 30 * time.Second
+	defaultTaskTimeoutSec = 120
 )
 
 type taskAction struct {
@@ -303,6 +304,7 @@ func main() {
 	height := envIntOr("CGC_VIEWPORT_HEIGHT", 1080)
 	leaseIntervalSec := envIntOr("CGC_LEASE_INTERVAL_SEC", 5)
 	leaseDurationSec := envIntOr("CGC_LEASE_DURATION_SEC", 45)
+	taskTimeoutSec := envIntOr("CGC_DEFAULT_TASK_TIMEOUT_SEC", defaultTaskTimeoutSec)
 	taskQueueCap := clampInt(envIntOr("CGC_TASK_QUEUE_CAP", defaultTaskQueueCap), minTaskQueueCap, maxTaskQueueCap)
 	allowDevAuth := strings.EqualFold(strings.TrimSpace(os.Getenv("CGC_DEV_AUTH_HEADERS")), "true")
 
@@ -371,7 +373,9 @@ func main() {
 		QueueCap:      taskQueueCap,
 		ExecTask: func(taskCtx context.Context, task client.Task) {
 			curProfile, curDownload, curPrefixes := rtCfg.Snapshot()
-			executeTask(taskCtx, logger, task, guard, watchdog, chromeMgr, selkiesClient, cpClient, chrome.TaskConfig{
+			execCtx, cancel := context.WithTimeout(taskCtx, time.Duration(taskTimeoutSec)*time.Second)
+			defer cancel()
+			executeTask(execCtx, logger, task, guard, watchdog, chromeMgr, selkiesClient, cpClient, chrome.TaskConfig{
 				ProfileDir:      curProfile,
 				DownloadDir:     curDownload,
 				AllowedPrefixes: curPrefixes,

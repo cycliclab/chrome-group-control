@@ -16,7 +16,7 @@ import (
 
 const (
 	defaultLeaseDurationSec = 45
-	defaultTaskTimeoutSec   = 600
+	defaultTaskTimeoutSec   = 120
 	leaseExpiredReason      = "node lease expired"
 )
 
