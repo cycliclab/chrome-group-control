@@ -1,0 +1,16 @@
+services:
+  teleport:
+    image: public.ecr.aws/gravitational/teleport-distroless:17.2.0
+    restart: unless-stopped
+    command: ["start", "--config=/etc/teleport/teleport.yaml"]
+    ports:
+      - "127.0.0.1:3080:3080"
+      - "127.0.0.1:3025:3025"
+    volumes:
+      - ./teleport.yaml:/etc/teleport/teleport.yaml:ro
+      - teleport_data:/var/lib/teleport
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  teleport_data:

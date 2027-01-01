@@ -1,0 +1,36 @@
+version: v3
+teleport:
+  nodename: cgc-ops-teleport
+  data_dir: /var/lib/teleport
+  log:
+    output: stderr
+    severity: INFO
+    format:
+      output: json
+
+auth_service:
+  enabled: true
+  cluster_name: cgc-ops.tailnet.ts.net
+  listen_addr: 0.0.0.0:3025
+  session_recording: node-sync
+  audit_events_uri:
+    - "file:///var/lib/teleport/audit/events"
+  audit_sessions_uri: "file:///var/lib/teleport/audit/sessions"
+
+proxy_service:
+  enabled: true
+  web_listen_addr: 0.0.0.0:3080
+  public_addr: cgc-ops.tailnet.ts.net:3080
+  https_keypairs: []
+
+ssh_service:
+  enabled: true
+  labels:
+    tailscale_tag: "tag:ops"
+    role: "break-glass-ssh"
+  enhanced_recording:
+    enabled: true
+    command_buffer_size: 8
+    disk_buffer_size: 128
+    network_buffer_size: 8
+    cgroup_path: /cgroup2
