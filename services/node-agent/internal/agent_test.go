@@ -368,3 +368,94 @@ func TestCompletionSpecAndOutboundControlPlaneUpload(t *testing.T) {
 		t.Fatalf("uploaded artifact bytes mismatch: got %d bytes", len(uploadedBytes))
 	}
 }
+
+func TestDeadmanWatchdogX11KeysymNormalizationAndTimeoutRelease(t *testing.T) {
+	var mu sync.Mutex
+	var gotMods, gotBtns []string
+	done := make(chan struct{}, 1)
+
+	wd := deadman.NewWatchdogWithTimeout(func(_ context.Context, mods, btns []string) error {
+		mu.Lock()
+		gotMods = append([]string(nil), mods...)
+		gotBtns = append([]string(nil), btns...)
+		mu.Unlock()
+		select {
+		case done <- struct{}{}:
+		default:
+		}
+		return nil
+	}, 60*time.Millisecond)
+
+	wd.PressModifier("Control_L")
+	wd.PressModifier("Alt_R")
+	wd.PressModifier("Shift_L")
+	wd.PressModifier("Super_L")
+	wd.PressButton("left")
+
+	mods, btns := wd.HeldState()
+	wantMods := []string{"Alt", "Control", "Meta", "Shift"}
+	if len(mods) != len(wantMods) || len(btns) != 1 || btns[0] != "left" {
+		t.Fatalf("expected canonical held state %v + [left], got %v + %v", wantMods, mods, btns)
+	}
+	for i, w := range wantMods {
+		if mods[i] != w {
+			t.Fatalf("mods[%d] = %q, want %q", i, mods[i], w)
+		}
+	}
+
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatal("dead-man watchdog did not fire timeout release for X11 keysyms")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotMods) != len(wantMods) || len(gotBtns) != 1 || gotBtns[0] != "left" {
+		t.Fatalf("unexpected timeout release payload: mods=%v btns=%v", gotMods, gotBtns)
+	}
+	for i, w := range wantMods {
+		if gotMods[i] != w {
+			t.Fatalf("released mods[%d] = %q, want %q", i, gotMods[i], w)
+		}
+	}
+
+	// Cross-side alias release (Control_L pressed, Control_R released) clears ledger.
+	wd.PressModifier("Control_L")
+	wd.ReleaseModifier("Control_R")
+	modsAfter, _ := wd.HeldState()
+	if len(modsAfter) != 0 {
+		t.Fatalf("expected Control_R to release Control_L, got %v", modsAfter)
+	}
+}
+
+func TestSelkiesFrameCapRejectsOver4MiB(t *testing.T) {
+	var serveSize int
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/frame" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "image/webp")
+		_, _ = w.Write(bytes.Repeat([]byte("W"), serveSize))
+	}))
+	defer ts.Close()
+
+	sc, err := selkies.NewClient(ts.URL, "", ts.Client())
+	if err != nil {
+		t.Fatalf("new selkies client: %v", err)
+	}
+
+	// Exact 4 MiB succeeds.
+	serveSize = 4 << 20
+	frame, err := sc.CaptureSingleFrameWebP(context.Background())
+	if err != nil || len(frame) != 4<<20 {
+		t.Fatalf("expected exact 4 MiB frame to succeed, got len=%d err=%v", len(frame), err)
+	}
+
+	// 4 MiB + 1 byte rejected.
+	serveSize = (4 << 20) + 1
+	if _, err := sc.CaptureSingleFrameWebP(context.Background()); err == nil {
+		t.Fatalf("expected > 4 MiB frame to be rejected")
+	}
+}

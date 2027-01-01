@@ -16,7 +16,9 @@ import (
 
 	"github.com/cycliclab/dsh-chrome-fleet/services/node-agent/internal/chrome"
 	"github.com/cycliclab/dsh-chrome-fleet/services/node-agent/internal/client"
+	"github.com/cycliclab/dsh-chrome-fleet/services/node-agent/internal/deadman"
 	"github.com/cycliclab/dsh-chrome-fleet/services/node-agent/internal/fencing"
+	"github.com/cycliclab/dsh-chrome-fleet/services/node-agent/internal/selkies"
 )
 
 type fakeCP struct {
@@ -482,5 +484,72 @@ func TestPollOnceAppliesNodeConfigOnlyAfterFenceAdvance(t *testing.T) {
 	_, _, got = rt.Snapshot()
 	if len(got) != 1 || got[0] != sub {
 		t.Fatalf("fresh lease response should narrow runtimeConfig to %q, got %v", sub, got)
+	}
+}
+
+func TestExecuteTaskActionWiresWatchdogAcrossKeyboardAndMouse(t *testing.T) {
+	var mu sync.Mutex
+	var actions []map[string]any
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		mu.Lock()
+		actions = append(actions, payload)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+
+	sc, err := selkies.NewClient(ts.URL, "", ts.Client())
+	if err != nil {
+		t.Fatalf("new selkies client: %v", err)
+	}
+	wd := deadman.NewWatchdogWithTimeout(sc.ReleaseInputs, 80*time.Millisecond)
+
+	// 1. Shortcut with Control_L + "c" releases cleanly on success.
+	if err := executeTaskAction(context.Background(), taskAction{
+		Type:      "shortcut",
+		Modifiers: []string{"Control_L"},
+		Key:       "c",
+	}, wd, sc, 1280, 720); err != nil {
+		t.Fatalf("shortcut action: %v", err)
+	}
+	if mods, btns := wd.HeldState(); len(mods) != 0 || len(btns) != 0 {
+		t.Fatalf("expected empty held state after shortcut, got mods=%v btns=%v", mods, btns)
+	}
+
+	// 2. mouse_down + key_down leaves held inputs tracked and auto-releases on watchdog timeout.
+	if err := executeTaskAction(context.Background(), taskAction{
+		Type: "key_down",
+		Key:  "Control_L",
+	}, wd, sc, 1280, 720); err != nil {
+		t.Fatalf("key_down action: %v", err)
+	}
+	if err := executeTaskAction(context.Background(), taskAction{
+		Type:   "mouse_down",
+		Button: "left",
+		XNorm:  0.5,
+		YNorm:  0.5,
+	}, wd, sc, 1280, 720); err != nil {
+		t.Fatalf("mouse_down action: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if mods, btns := wd.HeldState(); len(mods) != 0 || len(btns) != 0 {
+		t.Fatalf("expected watchdog timeout to clear held state, got mods=%v btns=%v", mods, btns)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	var sawKeyUpControl, sawMouseUpLeft bool
+	for _, a := range actions {
+		if a["action"] == "key_up" && a["key"] == "Control" {
+			sawKeyUpControl = true
+		}
+		if a["action"] == "mouse_up" && a["button"] == "left" {
+			sawMouseUpLeft = true
+		}
+	}
+	if !sawKeyUpControl || !sawMouseUpLeft {
+		t.Fatalf("expected watchdog to emit canonical key_up(Control) & mouse_up(left), got actions=%+v", actions)
 	}
 }

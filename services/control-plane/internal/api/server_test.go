@@ -1193,3 +1193,20 @@ func TestWorkerLeaseReturnsNodeConfig(t *testing.T) {
 		t.Fatalf("unexpected allowed_root_prefixes in node_config: %+v", body2.NodeConfig.AllowedRootPrefixes)
 	}
 }
+
+// 17. S3: Default fleet settings use default_task_timeout_sec = 120.
+func TestDefaultFleetSettingsTaskTimeout120(t *testing.T) {
+	h := newHarness(t)
+	resp := h.doReq(t, http.MethodGet, "/api/v1/settings", nil, operatorHeaders())
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on GET /api/v1/settings, got %d", resp.StatusCode)
+	}
+	var got model.FleetSettings
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatalf("decode settings: %v", err)
+	}
+	if got.DefaultTaskTimeoutSec != 120 {
+		t.Fatalf("expected default_task_timeout_sec == 120, got %d", got.DefaultTaskTimeoutSec)
+	}
+}

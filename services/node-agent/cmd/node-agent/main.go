@@ -30,21 +30,29 @@ const (
 	minTaskQueueCap     = 1
 	maxTaskQueueCap     = 4
 
-	maxReportAttempts  = 5
-	reportRetryBase    = 1 * time.Second
-	reportRetryMaxWall = 30 * time.Second
+	maxReportAttempts     = 5
+	reportRetryBase       = 1 * time.Second
+	reportRetryMaxWall    = 30 * time.Second
+	minTaskTimeoutSec     = 5
+	defaultTaskTimeoutSec = 120
+	maxTaskTimeoutSec     = 3600
 )
 
 type taskAction struct {
-	Type  string  `json:"type"`
-	URL   string  `json:"url,omitempty"`
-	FromX float64 `json:"from_x,omitempty"`
-	FromY float64 `json:"from_y,omitempty"`
-	X     float64 `json:"x,omitempty"`
-	Y     float64 `json:"y,omitempty"`
-	XNorm float64 `json:"x_norm,omitempty"`
-	YNorm float64 `json:"y_norm,omitempty"`
-	Key   string  `json:"key,omitempty"`
+	Type      string   `json:"type"`
+	URL       string   `json:"url,omitempty"`
+	FromX     float64  `json:"from_x,omitempty"`
+	FromY     float64  `json:"from_y,omitempty"`
+	X         float64  `json:"x,omitempty"`
+	Y         float64  `json:"y,omitempty"`
+	XNorm     float64  `json:"x_norm,omitempty"`
+	YNorm     float64  `json:"y_norm,omitempty"`
+	Button    string   `json:"button,omitempty"`
+	DeltaX    int      `json:"delta_x,omitempty"`
+	DeltaY    int      `json:"delta_y,omitempty"`
+	Key       string   `json:"key,omitempty"`
+	Modifiers []string `json:"modifiers,omitempty"`
+	Text      string   `json:"text,omitempty"`
 }
 
 type controlPlaneAPI interface {
@@ -298,6 +306,7 @@ func main() {
 	height := envIntOr("CGC_VIEWPORT_HEIGHT", 1080)
 	leaseIntervalSec := envIntOr("CGC_LEASE_INTERVAL_SEC", 5)
 	leaseDurationSec := envIntOr("CGC_LEASE_DURATION_SEC", 45)
+	taskTimeoutSec := clampInt(envIntOr("CGC_DEFAULT_TASK_TIMEOUT_SEC", defaultTaskTimeoutSec), minTaskTimeoutSec, maxTaskTimeoutSec)
 	taskQueueCap := clampInt(envIntOr("CGC_TASK_QUEUE_CAP", defaultTaskQueueCap), minTaskQueueCap, maxTaskQueueCap)
 	allowDevAuth := strings.EqualFold(strings.TrimSpace(os.Getenv("CGC_DEV_AUTH_HEADERS")), "true")
 
@@ -366,12 +375,16 @@ func main() {
 		QueueCap:      taskQueueCap,
 		ExecTask: func(taskCtx context.Context, task client.Task) {
 			curProfile, curDownload, curPrefixes := rtCfg.Snapshot()
-			executeTask(taskCtx, logger, task, guard, watchdog, chromeMgr, selkiesClient, cpClient, chrome.TaskConfig{
+			execCtx, cancel := context.WithTimeout(taskCtx, time.Duration(taskTimeoutSec)*time.Second)
+			defer cancel()
+			executeTask(execCtx, logger, task, guard, watchdog, chromeMgr, selkiesClient, cpClient, chrome.TaskConfig{
 				ProfileDir:      curProfile,
 				DownloadDir:     curDownload,
 				AllowedPrefixes: curPrefixes,
 				Width:           width,
 				Height:          height,
+				Display:         envOr("CGC_DISPLAY", os.Getenv("DISPLAY")),
+				XAuthority:      envOr("CGC_XAUTHORITY", os.Getenv("XAUTHORITY")),
 			})
 		},
 	})
@@ -426,19 +439,9 @@ func executeTask(
 		_ = chromeMgr.StopForTask(context.Background(), task.ID)
 	}()
 
-	if act.Type == "click" {
-		targetX, targetY := act.X, act.Y
-		if act.XNorm > 0 || act.YNorm > 0 {
-			targetX, targetY = act.XNorm, act.YNorm
-		}
-		if err := selkiesClient.MoveAndClick(ctx,
-			selkies.Point{X: act.FromX, Y: act.FromY},
-			selkies.Point{X: targetX, Y: targetY},
-			cfg.Width, cfg.Height, 12,
-		); err != nil {
-			_ = reportResultWithRetry(reportCtx, logger, cpClient, nil, task.ID, task.FenceToken, "failed", nil, err.Error())
-			return
-		}
+	if err := executeTaskAction(ctx, act, watchdog, selkiesClient, cfg.Width, cfg.Height); err != nil {
+		_ = reportResultWithRetry(reportCtx, logger, cpClient, nil, task.ID, task.FenceToken, "failed", nil, err.Error())
+		return
 	}
 
 	resultPayload := map[string]any{"status": "ok"}
@@ -601,4 +604,133 @@ func validateTaskPaths(baseCfg chrome.TaskConfig, rawSpec json.RawMessage) (chro
 		}
 	}
 	return cfg, spec, false, nil
+}
+
+func executeTaskAction(
+	ctx context.Context,
+	act taskAction,
+	watchdog *deadman.Watchdog,
+	selkiesClient *selkies.Client,
+	width, height int,
+) error {
+	targetX, targetY := act.X, act.Y
+	if act.XNorm > 0 || act.YNorm > 0 {
+		targetX, targetY = act.XNorm, act.YNorm
+	}
+	fromPt := selkies.Point{X: act.FromX, Y: act.FromY}
+	toPt := selkies.Point{X: targetX, Y: targetY}
+	btn := strings.TrimSpace(act.Button)
+	if btn == "" {
+		btn = "left"
+	}
+
+	switch strings.TrimSpace(act.Type) {
+	case "click":
+		if watchdog != nil {
+			watchdog.PressButton(btn)
+			watchdog.Touch()
+		}
+		var err error
+		if btn == "left" {
+			err = selkiesClient.MoveAndClick(ctx, fromPt, toPt, width, height, 12)
+		} else {
+			if err = selkiesClient.MouseMove(ctx, fromPt, toPt, width, height, 12); err == nil {
+				if watchdog != nil {
+					watchdog.Touch()
+				}
+				if err = selkiesClient.MouseDown(ctx, btn, toPt, width, height); err == nil {
+					err = selkiesClient.MouseUp(ctx, btn, toPt, width, height)
+				}
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if watchdog != nil {
+			watchdog.ReleaseButton(btn)
+		}
+	case "mouse_down":
+		if watchdog != nil {
+			watchdog.PressButton(btn)
+		}
+		if err := selkiesClient.MouseMove(ctx, fromPt, toPt, width, height, 12); err != nil {
+			return err
+		}
+		if watchdog != nil {
+			watchdog.Touch()
+		}
+		return selkiesClient.MouseDown(ctx, btn, toPt, width, height)
+	case "mouse_up":
+		if err := selkiesClient.MouseUp(ctx, btn, toPt, width, height); err != nil {
+			return err
+		}
+		if watchdog != nil {
+			watchdog.ReleaseButton(btn)
+		}
+	case "move", "mouse_move":
+		if watchdog != nil {
+			watchdog.Touch()
+		}
+		return selkiesClient.MouseMove(ctx, fromPt, toPt, width, height, 12)
+	case "scroll":
+		if watchdog != nil {
+			watchdog.Touch()
+		}
+		return selkiesClient.Scroll(ctx, toPt, width, height, act.DeltaX, act.DeltaY)
+	case "key", "key_press", "shortcut":
+		for _, mod := range act.Modifiers {
+			if watchdog != nil {
+				watchdog.PressModifier(mod)
+			}
+			if err := selkiesClient.KeyDown(ctx, mod); err != nil {
+				return err
+			}
+		}
+		if strings.TrimSpace(act.Key) != "" {
+			if watchdog != nil {
+				watchdog.PressModifier(act.Key)
+				watchdog.Touch()
+			}
+			if err := selkiesClient.KeyDown(ctx, act.Key); err != nil {
+				return err
+			}
+			if err := selkiesClient.KeyUp(ctx, act.Key); err != nil {
+				return err
+			}
+			if watchdog != nil {
+				watchdog.ReleaseModifier(act.Key)
+			}
+		}
+		for i := len(act.Modifiers) - 1; i >= 0; i-- {
+			mod := act.Modifiers[i]
+			if err := selkiesClient.KeyUp(ctx, mod); err != nil {
+				return err
+			}
+			if watchdog != nil {
+				watchdog.ReleaseModifier(mod)
+			}
+		}
+	case "key_down":
+		if watchdog != nil {
+			watchdog.PressModifier(act.Key)
+		}
+		return selkiesClient.KeyDown(ctx, act.Key)
+	case "key_up":
+		if err := selkiesClient.KeyUp(ctx, act.Key); err != nil {
+			return err
+		}
+		if watchdog != nil {
+			watchdog.ReleaseModifier(act.Key)
+		}
+	case "type", "text":
+		if watchdog != nil {
+			watchdog.Touch()
+		}
+		return selkiesClient.SendText(ctx, act.Text)
+	case "release_all":
+		if watchdog != nil {
+			return watchdog.ReleaseAll(ctx, "explicit_action")
+		}
+	}
+	return nil
 }
