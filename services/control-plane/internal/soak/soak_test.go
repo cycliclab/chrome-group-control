@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/api"
-	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/gateway"
-	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/model"
-	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/store"
+	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/api"
+	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/gateway"
+	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/model"
+	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/store"
 )
 
 func TestFiftyNodeSyntheticSoakAndWebPTurnaround(t *testing.T) {

@@ -67,3 +67,47 @@ jobs:
 
       - name: Run unified syntax, JSON/YAML & hygiene guardrails
         run: python3 scripts/verify-hygiene.py --require-dist
+
+  postgres-schema:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: cgc
+          POSTGRES_PASSWORD: cgc_test_password
+          POSTGRES_DB: cgc_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install psql client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+
+      - name: Apply 0001_init.sql and verify append-only audit_logs trigger
+        env:
+          PGPASSWORD: cgc_test_password
+        run: |
+          psql -h 127.0.0.1 -U cgc -d cgc_test -v ON_ERROR_STOP=1 -f services/control-plane/migrations/0001_init.sql
+          psql -h 127.0.0.1 -U cgc -d cgc_test -v ON_ERROR_STOP=1 -c "INSERT INTO audit_logs (actor_role, actor_id, action, target_id, decision) VALUES ('operator', 'ci', 'test', 'node-1', 'ALLOWED');"
+          # UPDATE/DELETE on audit_logs must raise an exception from trg_audit_logs_immutable
+          if UPDATE_OUT=$(psql -h 127.0.0.1 -U cgc -d cgc_test -v ON_ERROR_STOP=1 -c "UPDATE audit_logs SET decision = 'DENIED';" 2>&1); then
+            echo "ERROR: UPDATE on audit_logs unexpectedly succeeded"
+            exit 1
+          fi
+          echo "${UPDATE_OUT}" | grep -q "append-only"
+          if DELETE_OUT=$(psql -h 127.0.0.1 -U cgc -d cgc_test -v ON_ERROR_STOP=1 -c "DELETE FROM audit_logs;" 2>&1); then
+            echo "ERROR: DELETE on audit_logs unexpectedly succeeded"
+            exit 1
+          fi
+          echo "${DELETE_OUT}" | grep -q "append-only"
+          ROW_COUNT=$(psql -h 127.0.0.1 -U cgc -d cgc_test -tAc "SELECT count(*) FROM audit_logs WHERE decision = 'ALLOWED';")
+          echo "audit_logs protected row count: ${ROW_COUNT}"
+          test "${ROW_COUNT}" = "1"

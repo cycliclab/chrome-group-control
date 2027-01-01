@@ -13,12 +13,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/cycliclab/chrome-group-control/services/node-agent/internal/chrome"
-	"github.com/cycliclab/chrome-group-control/services/node-agent/internal/client"
-	"github.com/cycliclab/chrome-group-control/services/node-agent/internal/deadman"
-	"github.com/cycliclab/chrome-group-control/services/node-agent/internal/fencing"
-	"github.com/cycliclab/chrome-group-control/services/node-agent/internal/selkies"
-	"github.com/cycliclab/chrome-group-control/services/node-agent/internal/verify"
+	"github.com/cycliclab/dsh-chrome-fleet/services/node-agent/internal/chrome"
+	"github.com/cycliclab/dsh-chrome-fleet/services/node-agent/internal/client"
+	"github.com/cycliclab/dsh-chrome-fleet/services/node-agent/internal/deadman"
+	"github.com/cycliclab/dsh-chrome-fleet/services/node-agent/internal/fencing"
+	"github.com/cycliclab/dsh-chrome-fleet/services/node-agent/internal/selkies"
+	"github.com/cycliclab/dsh-chrome-fleet/services/node-agent/internal/verify"
 )
 
 type taskAction struct {

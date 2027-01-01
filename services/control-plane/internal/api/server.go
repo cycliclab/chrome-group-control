@@ -20,10 +20,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/canary"
-	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/gateway"
-	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/model"
-	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/store"
+	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/canary"
+	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/gateway"
+	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/model"
+	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/store"
 )
 
 const (

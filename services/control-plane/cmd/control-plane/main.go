@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"database/sql"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -14,10 +15,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/api"
-	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/gateway"
-	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/lease"
-	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/store"
+	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/api"
+	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/gateway"
+	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/lease"
+	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/store"
 )
 
 func main() {
@@ -33,10 +34,32 @@ func main() {
 	artifactSecret := []byte(strings.TrimSpace(os.Getenv("CGC_ARTIFACT_SIGNING_SECRET")))
 	allowDevAuth := strings.EqualFold(strings.TrimSpace(os.Getenv("CGC_ALLOW_DEV_AUTH_HEADERS")), "true")
 
-	// MemoryStore is used as the zero-dependency runtime store when no SQL driver
-	// is registered; PostgresStore is wired when a PostgreSQL database/sql driver
-	// is compiled in (see migrations/0001_init.sql and internal/store/postgres.go).
-	var st store.Store = store.NewMemoryStore()
+	dbURL := strings.TrimSpace(os.Getenv("CGC_DATABASE_URL"))
+	var st store.Store
+	if dbURL != "" {
+		db, err := sql.Open(envOr("CGC_DB_DRIVER", "pgx"), dbURL)
+		if err != nil {
+			logger.Error("failed to open PostgreSQL database", "error", err)
+			os.Exit(1)
+		}
+		defer db.Close()
+		pingCtx, pingCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err = db.PingContext(pingCtx)
+		pingCancel()
+		if err != nil {
+			logger.Error("failed to ping PostgreSQL database", "error", err)
+			os.Exit(1)
+		}
+		st = store.NewPostgresStore(db)
+		logger.Info("using PostgreSQL persistent store")
+	} else {
+		if allowDevAuth {
+			logger.Warn("CGC_DATABASE_URL not set; using in-memory store (dev/test mode only)")
+		} else {
+			logger.Warn("CGC_DATABASE_URL not set; using ephemeral in-memory store (state will not persist across restarts)")
+		}
+		st = store.NewMemoryStore()
+	}
 
 	hub := gateway.NewHub(queueSize)
 	sweeper := lease.NewSweeper(st, time.Duration(sweepIntervalSec)*time.Second)

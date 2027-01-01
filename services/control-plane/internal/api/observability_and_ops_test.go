@@ -13,9 +13,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/api"
-	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/canary"
-	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/model"
+	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/api"
+	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/canary"
+	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/model"
 )
 
 func TestMetricsAndCanaryAndArtifactDownloadEndpoints(t *testing.T) {

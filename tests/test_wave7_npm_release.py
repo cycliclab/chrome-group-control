@@ -27,11 +27,13 @@ class TestWave7DocsAndArchive(unittest.TestCase):
     def test_root_readmes_separate_plugin_setup_and_fleet_deployment(self) -> None:
         en = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         zh = (REPO_ROOT / "README.zh-CN.md").read_text(encoding="utf-8")
-        self.assertIn("Local DSH Thin Plugin Setup", en)
-        self.assertIn("Self-Hosted Control Plane & Node Fleet Deployment", en)
+        self.assertIn("## Install", en)
+        self.assertIn("## Compatibility", en)
+        self.assertIn("## Self-Hosted Backend Deployment", en)
         self.assertNotIn("verify-npm-tarball.py", en)
-        self.assertIn("本地源码加载 DSH 瘦客户端插件", zh)
-        self.assertIn("自托管控制面与节点集群部署", zh)
+        self.assertIn("## 安装与加载", zh)
+        self.assertIn("## 兼容性", zh)
+        self.assertIn("## 自托管后端部署", zh)
         self.assertNotIn("verify-npm-tarball.py", zh)
 
     def test_openspec_v2_change_is_archived(self) -> None:

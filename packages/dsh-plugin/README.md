@@ -45,4 +45,4 @@ Remove the `insert:` entry from `cordis.patch.yml` to leave zero residual state.
 
 ## Self-Hosted Control Plane & Fleet Deployment
 
-See the monorepo root [`README.md`](https://github.com/cycliclab/chrome-group-control#readme) for Headscale `v0.29.9`, Go 1.24 Control Plane, Outbound Node Agent, and Selkies `v2.3.1` deployment guides.
+See the monorepo root [`README.md`](https://github.com/cycliclab/dsh-chrome-fleet#readme) for Headscale `v0.29.9`, Go 1.24 Control Plane, Outbound Node Agent, and Selkies `v2.3.1` deployment guides.

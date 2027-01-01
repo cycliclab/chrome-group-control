@@ -5,7 +5,7 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/store"
+	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/store"
 )
 
 const DefaultSweepInterval = 5 * time.Second

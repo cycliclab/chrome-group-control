@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/canary"
-	"github.com/cycliclab/chrome-group-control/services/control-plane/internal/model"
+	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/canary"
+	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/model"
 )
 
 // handleMetrics exposes lightweight Prometheus text exposition metrics for fleet observability.

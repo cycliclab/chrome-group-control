@@ -13,12 +13,12 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/cycliclab/chrome-group-control.git",
+    "url": "git+https://github.com/cycliclab/dsh-chrome-fleet.git",
     "directory": "packages/dsh-plugin"
   },
-  "homepage": "https://github.com/cycliclab/chrome-group-control#readme",
+  "homepage": "https://github.com/cycliclab/dsh-chrome-fleet#readme",
   "bugs": {
-    "url": "https://github.com/cycliclab/chrome-group-control/issues"
+    "url": "https://github.com/cycliclab/dsh-chrome-fleet/issues"
   },
   "main": "./dist/host/index.js",
   "types": "./dist/host/index.d.ts",
