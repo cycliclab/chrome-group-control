@@ -16,6 +16,7 @@ var (
 	ErrStaleFenceToken   = errors.New("stale fence token")
 	ErrInvalidTransition = errors.New("invalid task state transition")
 	ErrInvalidPath       = errors.New("invalid jailed path")
+	ErrInvalidSettings   = errors.New("invalid fleet settings")
 	ErrPermissionDenied  = errors.New("permission denied")
 	ErrRolloutNotFound   = errors.New("canary rollout not found")
 	ErrRolloutExists     = errors.New("canary rollout already exists")

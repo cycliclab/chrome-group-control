@@ -12,6 +12,11 @@ import (
 // ProtocolVersion identifies the control-plane <-> agent/client wire contract.
 const ProtocolVersion = "1"
 
+const (
+	MinTaskTimeoutSec = 5
+	MaxTaskTimeoutSec = 3600
+)
+
 // TaskState represents the lifecycle state of a FleetTask.
 type TaskState string
 
@@ -197,6 +202,46 @@ var sensitivePathPrefixes = []string{
 	"/.ssh",
 }
 
+// ValidateFleetSettings enforces bounded timeouts and non-root, non-sensitive
+// allowed_root_prefixes for global fleet settings.
+func ValidateFleetSettings(s FleetSettings) error {
+	if s.DefaultTaskTimeoutSec < MinTaskTimeoutSec || s.DefaultTaskTimeoutSec > MaxTaskTimeoutSec {
+		return fmt.Errorf("default_task_timeout_sec must be between %d and %d", MinTaskTimeoutSec, MaxTaskTimeoutSec)
+	}
+	if len(s.AllowedRootPrefixes) == 0 {
+		return errors.New("allowed_root_prefixes must not be empty")
+	}
+	for _, rawPrefix := range s.AllowedRootPrefixes {
+		if strings.TrimSpace(rawPrefix) == "" {
+			return errors.New("allowed_root_prefixes must not contain empty entries")
+		}
+		if strings.ContainsRune(rawPrefix, 0) {
+			return errors.New("allowed_root_prefixes must not contain null bytes")
+		}
+		if !strings.HasPrefix(rawPrefix, "/") {
+			return fmt.Errorf("allowed root prefix %q must be absolute", rawPrefix)
+		}
+		for _, seg := range strings.Split(rawPrefix, "/") {
+			if seg == ".." {
+				return fmt.Errorf("allowed root prefix %q must not contain traversal segments", rawPrefix)
+			}
+			if seg == ".ssh" {
+				return fmt.Errorf("allowed root prefix %q must not reference .ssh directory", rawPrefix)
+			}
+		}
+		cleaned := path.Clean(rawPrefix)
+		if cleaned == "/" {
+			return errors.New("allowed_root_prefixes must not contain root directory /")
+		}
+		for _, sensitive := range sensitivePathPrefixes {
+			if isWithinPrefix(cleaned, sensitive) {
+				return fmt.Errorf("allowed root prefix %q targets sensitive directory %q", cleaned, sensitive)
+			}
+		}
+	}
+	return nil
+}
+
 // ValidateJailedPath ensures rawPath is a clean absolute POSIX path without
 // traversal segments, null bytes, or sensitive system directories, and that it
 // resides under at least one prefix in allowedPrefixes.
@@ -237,6 +282,9 @@ func ValidateJailedPath(rawPath string, allowedPrefixes []string) (string, error
 			continue
 		}
 		cleanPrefix := path.Clean(rawPrefix)
+		if cleanPrefix == "/" {
+			continue
+		}
 		if isWithinPrefix(cleaned, cleanPrefix) {
 			return cleaned, nil
 		}
@@ -247,7 +295,7 @@ func ValidateJailedPath(rawPath string, allowedPrefixes []string) (string, error
 
 func isWithinPrefix(cleanedPath, cleanPrefix string) bool {
 	if cleanPrefix == "/" {
-		return strings.HasPrefix(cleanedPath, "/")
+		return false
 	}
 	return cleanedPath == cleanPrefix || strings.HasPrefix(cleanedPath, cleanPrefix+"/")
 }

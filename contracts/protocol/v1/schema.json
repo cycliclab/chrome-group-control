@@ -2,16 +2,20 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://cycliclab.dev/schemas/chrome-group-control/protocol/v1/schema.json",
   "title": "Chrome Group Control Protocol v1",
-  "description": "Wire contract for cycliclab/chrome-group-control Control Plane v1 (HTTP header X-CGC-Protocol-Version: 1).",
+  "description": "Wire contract for cycliclab/dsh-chrome-fleet Control Plane v1 (HTTP header X-CGC-Protocol-Version: 1 is mandatory on all endpoints except /healthz and /metrics; missing -> 400 PROTOCOL_VERSION_MISSING, mismatch -> 426 PROTOCOL_VERSION_MISMATCH).",
   "oneOf": [
-    { "$ref": "#/$defs/ControlCommand" },
-    { "$ref": "#/$defs/WorkerReport" }
+    {
+      "$ref": "#/$defs/ControlCommand"
+    },
+    {
+      "$ref": "#/$defs/WorkerReport"
+    }
   ],
   "$defs": {
     "ProtocolVersion": {
       "type": "string",
       "const": "1",
-      "description": "Must match header X-CGC-Protocol-Version: 1."
+      "description": "Must match mandatory header X-CGC-Protocol-Version: 1 (exempt only on /healthz and /metrics)."
     },
     "TaskState": {
       "type": "string",
@@ -40,7 +44,10 @@
       "type": "object",
       "description": "Declarative local inotify/stat verification spec evaluated by the Node Agent (zero CDP / zero arbitrary shell scripts).",
       "additionalProperties": false,
-      "required": ["watch_dir", "glob"],
+      "required": [
+        "watch_dir",
+        "glob"
+      ],
       "properties": {
         "watch_dir": {
           "$ref": "#/$defs/AbsolutePath"
@@ -52,8 +59,16 @@
         },
         "exclude_suffix": {
           "type": "array",
-          "items": { "type": "string", "minLength": 1, "maxLength": 64 },
-          "default": [".crdownload", ".part", ".tmp"]
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "default": [
+            ".crdownload",
+            ".part",
+            ".tmp"
+          ]
         },
         "stable_window_ms": {
           "type": "integer",
@@ -89,7 +104,9 @@
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "items": { "$ref": "#/$defs/AbsolutePath" }
+          "items": {
+            "$ref": "#/$defs/AbsolutePath"
+          }
         }
       }
     },
@@ -113,14 +130,17 @@
         },
         "default_task_timeout_sec": {
           "type": "integer",
-          "minimum": 1,
-          "maximum": 86400
+          "minimum": 5,
+          "maximum": 3600
         },
         "allowed_root_prefixes": {
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "items": { "$ref": "#/$defs/AbsolutePath" }
+          "items": {
+            "$ref": "#/$defs/AbsolutePath"
+          },
+          "description": "Non-empty list of absolute non-root, non-sensitive POSIX directory prefixes (rejects /, /etc, /root, /proc, /sys, /dev, .ssh)."
         }
       }
     },
@@ -137,17 +157,41 @@
         "expires_at"
       ],
       "properties": {
-        "task_id": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "node_id": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "filename": { "type": "string", "minLength": 1, "maxLength": 512 },
-        "upload_url": { "type": "string", "minLength": 1, "maxLength": 2048 },
-        "method": { "type": "string", "enum": ["PUT"] },
-        "expires_at": { "type": "string", "format": "date-time" }
+        "task_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "node_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "filename": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "upload_url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048
+        },
+        "method": {
+          "type": "string",
+          "enum": [
+            "PUT"
+          ]
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time"
+        }
       }
     },
     "ControlCommand": {
       "type": "object",
-      "description": "Unidirectional command dispatched from Control Plane to a worker node with monotonic fence_token.",
+      "description": "Unidirectional command queued by Control Plane and claimed by a worker node via outbound Lease Pull with monotonic fence_token.",
       "additionalProperties": false,
       "required": [
         "protocol_version",
@@ -157,12 +201,29 @@
         "action"
       ],
       "properties": {
-        "protocol_version": { "$ref": "#/$defs/ProtocolVersion" },
-        "task_id": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "node_id": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "fence_token": { "type": "integer", "minimum": 1 },
-        "action": { "type": "object" },
-        "completion_spec": { "$ref": "#/$defs/CompletionSpec" }
+        "protocol_version": {
+          "$ref": "#/$defs/ProtocolVersion"
+        },
+        "task_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "node_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "fence_token": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "action": {
+          "type": "object"
+        },
+        "completion_spec": {
+          "$ref": "#/$defs/CompletionSpec"
+        }
       }
     },
     "WorkerReport": {
@@ -177,14 +238,36 @@
         "state"
       ],
       "properties": {
-        "protocol_version": { "$ref": "#/$defs/ProtocolVersion" },
-        "node_id": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "task_id": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "fence_token": { "type": "integer", "minimum": 1 },
-        "state": { "$ref": "#/$defs/TaskState" },
-        "result": { "type": "object" },
-        "error_message": { "type": "string", "maxLength": 16384 },
-        "artifact_sha256": { "$ref": "#/$defs/Sha256Hex" }
+        "protocol_version": {
+          "$ref": "#/$defs/ProtocolVersion"
+        },
+        "node_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "task_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "fence_token": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "state": {
+          "$ref": "#/$defs/TaskState"
+        },
+        "result": {
+          "type": "object"
+        },
+        "error_message": {
+          "type": "string",
+          "maxLength": 16384
+        },
+        "artifact_sha256": {
+          "$ref": "#/$defs/Sha256Hex"
+        }
       }
     }
   }

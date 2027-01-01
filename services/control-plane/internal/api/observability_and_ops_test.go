@@ -19,12 +19,11 @@ import (
 
 	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/api"
 	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/canary"
-	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/gateway"
 	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/model"
 )
 
 func TestMetricsAndCanaryAndArtifactDownloadEndpoints(t *testing.T) {
-	h := newHarness(t, 8)
+	h := newHarness(t)
 	client := h.server.Client()
 
 	// 1. Check Prometheus /metrics endpoint.
@@ -140,7 +139,7 @@ func TestMetricsAndCanaryAndArtifactDownloadEndpoints(t *testing.T) {
 }
 
 func TestCanaryRolloutPersistenceAcrossServerRestart(t *testing.T) {
-	h := newHarness(t, 8)
+	h := newHarness(t)
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatalf("keygen: %v", err)
@@ -172,7 +171,7 @@ func TestCanaryRolloutPersistenceAcrossServerRestart(t *testing.T) {
 	}
 
 	// Simulate control-plane restart: brand-new Server instance backed by the same Store.
-	restartedSrv := api.NewServer(h.store, gateway.NewHub(8), api.Config{
+	restartedSrv := api.NewServer(h.store, api.Config{
 		OperatorToken:       "test-operator-secret",
 		ArtifactSecret:      []byte("unit-test-hmac-secret-32-bytes!!"),
 		ArtifactDir:         h.artDir,
@@ -211,7 +210,7 @@ func TestCanaryRolloutPersistenceAcrossServerRestart(t *testing.T) {
 }
 
 func TestMCPArtifactAndCanaryParity(t *testing.T) {
-	h := newHarness(t, 8)
+	h := newHarness(t)
 	opHeaders := map[string]string{"Authorization": "Bearer test-operator-secret"}
 
 	callMCP := func(id int, method string, params any) (map[string]any, bool) {

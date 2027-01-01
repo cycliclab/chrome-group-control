@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/gateway"
 	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/model"
 	"github.com/cycliclab/dsh-chrome-fleet/services/control-plane/internal/store"
 )
@@ -95,6 +94,11 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, a 
 	var req model.FleetSettings
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "BAD_REQUEST", "message": "invalid JSON body"})
+		return
+	}
+	if err := model.ValidateFleetSettings(req); err != nil {
+		s.recordAudit(r.Context(), a, "update_settings", "fleet", "DENIED", map[string]any{"reason": err.Error()})
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "INVALID_SETTINGS", "message": err.Error()})
 		return
 	}
 	updated, err := s.store.UpdateSettings(r.Context(), req)
@@ -211,50 +215,15 @@ func (s *Server) dispatchTasks(ctx context.Context, a actor, req createTasksRequ
 			continue
 		}
 
-		cmd := gateway.DispatchedCommand{
-			TaskID:         created.ID,
+		taskCopy := created
+		tasks = append(tasks, created)
+		outcomes = append(outcomes, dispatchOutcome{
 			NodeID:         node.ID,
-			FenceToken:     created.FenceToken,
-			Action:         created.Action,
-			CompletionSpec: created.CompletionSpec,
-		}
-		enqErr := s.hub.Enqueue(node.ID, cmd)
-		switch {
-		case enqErr == nil:
-			if transitioned, tErr := s.store.TransitionTask(ctx, created.ID, node.ID, created.FenceToken, model.TaskDispatched, nil, ""); tErr == nil {
-				created = transitioned
-			}
-			taskCopy := created
-			tasks = append(tasks, created)
-			outcomes = append(outcomes, dispatchOutcome{
-				NodeID:         node.ID,
-				TaskID:         created.ID,
-				State:          created.State,
-				DispatchStatus: "dispatched",
-				Task:           &taskCopy,
-			})
-		case errors.Is(enqErr, gateway.ErrBackpressure):
-			taskCopy := created
-			tasks = append(tasks, created)
-			outcomes = append(outcomes, dispatchOutcome{
-				NodeID:         node.ID,
-				TaskID:         created.ID,
-				State:          created.State,
-				DispatchStatus: "backpressure",
-				Error:          enqErr.Error(),
-				Task:           &taskCopy,
-			})
-		default:
-			taskCopy := created
-			tasks = append(tasks, created)
-			outcomes = append(outcomes, dispatchOutcome{
-				NodeID:         node.ID,
-				TaskID:         created.ID,
-				State:          created.State,
-				DispatchStatus: "queued_offline",
-				Task:           &taskCopy,
-			})
-		}
+			TaskID:         created.ID,
+			State:          created.State,
+			DispatchStatus: "queued",
+			Task:           &taskCopy,
+		})
 	}
 
 	s.recordAudit(ctx, a, "dispatch_tasks", batchID, "ALLOWED", map[string]any{
