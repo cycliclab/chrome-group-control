@@ -1,0 +1,76 @@
+name: Release Backend Artifacts
+
+on:
+  push:
+    tags:
+      - "backend-v*"
+
+permissions:
+  contents: write
+  packages: write
+  id-token: write
+
+jobs:
+  release-control-plane-image:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch Control Plane image
+        uses: docker/build-push-action@v6
+        with:
+          context: services/control-plane
+          file: services/control-plane/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/cycliclab/cgc-control-plane:${{ github.ref_name }}
+            ghcr.io/cycliclab/cgc-control-plane:latest
+
+  release-node-agent-binaries:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Run full Go vet & race tests before release
+        run: |
+          (cd services/control-plane && go vet ./... && go test -race ./...)
+          (cd services/node-agent && go vet ./... && go test -race ./...)
+
+      - name: Build static Node Agent binaries (linux/amd64 & linux/arm64)
+        working-directory: services/node-agent
+        run: |
+          mkdir -p ../../dist-release
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" \
+            -o ../../dist-release/cgc-node-agent-${{ github.ref_name }}-linux-amd64 ./cmd/node-agent
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" \
+            -o ../../dist-release/cgc-node-agent-${{ github.ref_name }}-linux-arm64 ./cmd/node-agent
+          (cd ../../dist-release && sha256sum cgc-node-agent-* > SHA256SUMS)
+
+      - name: Publish GitHub Release with static binaries and SHA256SUMS
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist-release/cgc-node-agent-*
+            dist-release/SHA256SUMS
