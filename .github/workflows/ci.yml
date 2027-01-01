@@ -140,6 +140,30 @@ jobs:
           echo "canary_rollouts verified count: ${ROLLED_COUNT}"
           test "${ROLLED_COUNT}" = "1"
 
+      - name: Apply 0003_slice_hardening.sql (idempotent) and verify constraints + indexes
+        env:
+          PGPASSWORD: cgc_test_password
+        run: |
+          psql -h 127.0.0.1 -U cgc -d cgc_test -v ON_ERROR_STOP=1 -f services/control-plane/migrations/0003_slice_hardening.sql
+          psql -h 127.0.0.1 -U cgc -d cgc_test -v ON_ERROR_STOP=1 -f services/control-plane/migrations/0003_slice_hardening.sql
+          # Lowercase decision must fail chk_audit_logs_decision_v2
+          if psql -h 127.0.0.1 -U cgc -d cgc_test -v ON_ERROR_STOP=1 -c "INSERT INTO audit_logs (actor_role, actor_id, action, target_id, decision) VALUES ('operator', 'ci', 'test', 'node-1', 'allow');" 2>/dev/null; then
+            echo "ERROR: lowercase audit decision unexpectedly passed CHECK"
+            exit 1
+          fi
+          # 31-byte public_key must fail chk_canary_rollouts_public_key_len
+          BAD_PUB_HEX=$(printf 'cd%.0s' {1..31})
+          if psql -h 127.0.0.1 -U cgc -d cgc_test -v ON_ERROR_STOP=1 -c "UPDATE canary_rollouts SET public_key = decode('${BAD_PUB_HEX}', 'hex') WHERE id = 'ci-rollout-1';" 2>/dev/null; then
+            echo "ERROR: 31-byte public_key unexpectedly passed CHECK"
+            exit 1
+          fi
+          # 32-byte public_key must succeed
+          GOOD_PUB_HEX=$(printf 'ef%.0s' {1..32})
+          psql -h 127.0.0.1 -U cgc -d cgc_test -v ON_ERROR_STOP=1 -c "UPDATE canary_rollouts SET public_key = decode('${GOOD_PUB_HEX}', 'hex') WHERE id = 'ci-rollout-1';"
+          IDX_COUNT=$(psql -h 127.0.0.1 -U cgc -d cgc_test -tAc "SELECT count(*) FROM pg_indexes WHERE tablename = 'fleet_tasks' AND indexname IN ('idx_fleet_tasks_list', 'idx_fleet_tasks_node_state_created');")
+          echo "fleet_tasks hardening index count: ${IDX_COUNT}"
+          test "${IDX_COUNT}" = "2"
+
       - name: Setup Go 1.24 for live PostgreSQL 16 integration tests
         uses: actions/setup-go@v5
         with:
