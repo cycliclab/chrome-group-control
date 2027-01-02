@@ -8,7 +8,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme_replace_in_env}
     volumes:
       - postgres-data:/var/lib/postgresql/data
-      - ../../services/control-plane/migrations/0001_init.sql:/docker-entrypoint-initdb.d/0001_init.sql:ro
+      - ../../services/control-plane/migrations:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cgc} -d ${POSTGRES_DB:-cgc}"]
       interval: 10s
@@ -37,21 +37,21 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      LISTEN_ADDR: ":8080"
-      OPERATOR_TOKEN: ${OPERATOR_TOKEN:-replace_with_operator_token}
-      SIGNING_SECRET: ${SIGNING_SECRET:-replace_with_hmac_secret}
-      ARTIFACT_DIR: /var/lib/cgc/artifacts
-      LEASE_SWEEP_INTERVAL_SEC: ${LEASE_SWEEP_INTERVAL_SEC:-5}
-      DATABASE_URL: postgres://${POSTGRES_USER:-cgc}:${POSTGRES_PASSWORD:-changeme_replace_in_env}@postgres:5432/${POSTGRES_DB:-cgc}?sslmode=disable
-      TLS_CA_FILE: ${TLS_CA_FILE:-}
-      TLS_CERT_FILE: ${TLS_CERT_FILE:-}
-      TLS_KEY_FILE: ${TLS_KEY_FILE:-}
+      CGC_LISTEN_ADDR: ":8443"
+      CGC_OPERATOR_TOKEN: ${CGC_OPERATOR_TOKEN:-replace_with_operator_token}
+      CGC_ARTIFACT_SIGNING_SECRET: ${CGC_ARTIFACT_SIGNING_SECRET:-replace_with_hmac_secret}
+      CGC_ARTIFACT_DIR: /var/lib/cgc/artifacts
+      CGC_LEASE_SWEEP_INTERVAL_SEC: ${CGC_LEASE_SWEEP_INTERVAL_SEC:-5}
+      CGC_DATABASE_URL: postgres://${POSTGRES_USER:-cgc}:${POSTGRES_PASSWORD:-changeme_replace_in_env}@postgres:5432/${POSTGRES_DB:-cgc}?sslmode=disable
+      CGC_TLS_CLIENT_CA_FILE: ${CGC_TLS_CLIENT_CA_FILE:-}
+      CGC_TLS_CERT_FILE: ${CGC_TLS_CERT_FILE:-}
+      CGC_TLS_KEY_FILE: ${CGC_TLS_KEY_FILE:-}
     ports:
-      - "127.0.0.1:${CGC_HTTP_PORT:-8080}:8080"
+      - "127.0.0.1:${CGC_PORT:-8443}:8443"
     volumes:
       - artifact-data:/var/lib/cgc/artifacts
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null 2>&1 || exit 1"]
+      test: ["CMD-SHELL", "if [ -n \"$CGC_TLS_CERT_FILE\" ] && [ -n \"$CGC_TLS_KEY_FILE\" ]; then wget --no-check-certificate -qO- https://127.0.0.1:8443/healthz; else wget -qO- http://127.0.0.1:8443/healthz; fi >/dev/null 2>&1 || exit 1"]
       interval: 15s
       timeout: 5s
       retries: 3
