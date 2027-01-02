@@ -3,6 +3,8 @@ package api_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -49,6 +51,8 @@ func (h *testHarness) doReq(t *testing.T, method, path string, body any, headers
 	var reader io.Reader
 	switch v := body.(type) {
 	case nil:
+	case io.Reader:
+		reader = v
 	case []byte:
 		reader = bytes.NewReader(v)
 	case string:
@@ -1208,5 +1212,239 @@ func TestDefaultFleetSettingsTaskTimeout120(t *testing.T) {
 	}
 	if got.DefaultTaskTimeoutSec != 120 {
 		t.Fatalf("expected default_task_timeout_sec == 120, got %d", got.DefaultTaskTimeoutSec)
+	}
+}
+
+type zeroByteReader struct{}
+
+func (zeroByteReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = 0
+	}
+	return len(p), nil
+}
+
+// 18. S4: Invalid taskID rejected with 400 INVALID_TASK_ID on artifact-grant and artifact-upload.
+func TestArtifactInvalidTaskIDRejected400(t *testing.T) {
+	h := newHarness(t)
+
+	for _, badID := range []string{"..evil", "task..1", "bad%5Cid"} {
+		gResp := h.doReq(t, http.MethodPost, "/api/v1/worker/tasks/"+badID+"/artifact-grant", map[string]any{
+			"fence_token": 1,
+			"filename":    "report.pdf",
+		}, workerHeaders("node-a"))
+		var gBody map[string]any
+		_ = json.NewDecoder(gResp.Body).Decode(&gBody)
+		gResp.Body.Close()
+		if gResp.StatusCode != http.StatusBadRequest || gBody["error"] != "INVALID_TASK_ID" {
+			t.Fatalf("grant badID=%q: expected 400 INVALID_TASK_ID, got status=%d body=%v", badID, gResp.StatusCode, gBody)
+		}
+
+		uResp := h.doReq(t, http.MethodPut, "/api/v1/worker/tasks/"+badID+"/artifacts/report.pdf?exp=9999999999&fence=1&sig=deadbeef", []byte("x"), workerHeaders("node-a"))
+		var uBody map[string]any
+		_ = json.NewDecoder(uResp.Body).Decode(&uBody)
+		uResp.Body.Close()
+		if uResp.StatusCode != http.StatusBadRequest || uBody["error"] != "INVALID_TASK_ID" {
+			t.Fatalf("upload badID=%q: expected 400 INVALID_TASK_ID, got status=%d body=%v", badID, uResp.StatusCode, uBody)
+		}
+	}
+}
+
+// 19. S4: Streaming artifact upload persists atomically with exact SHA-256 and leaves no .upload-* temp files.
+func TestArtifactStreamingUploadSHA256AndPersistence(t *testing.T) {
+	h := newHarness(t)
+
+	l := h.doReq(t, http.MethodPost, "/api/v1/worker/nodes/stream-node/lease", map[string]any{
+		"hostname":  "stream-node",
+		"holder_id": "holder-1",
+	}, workerHeaders("stream-node"))
+	l.Body.Close()
+
+	cr := h.doReq(t, http.MethodPost, "/api/v1/tasks", map[string]any{
+		"node_ids": []string{"stream-node"},
+		"action":   map[string]any{"type": "click"},
+	}, operatorHeaders())
+	cr.Body.Close()
+
+	claim := h.doReq(t, http.MethodPost, "/api/v1/worker/nodes/stream-node/lease", map[string]any{
+		"hostname":  "stream-node",
+		"holder_id": "holder-1",
+	}, workerHeaders("stream-node"))
+	var cb struct {
+		Lease model.NodeLease   `json:"lease"`
+		Tasks []model.FleetTask `json:"tasks"`
+	}
+	_ = json.NewDecoder(claim.Body).Decode(&cb)
+	claim.Body.Close()
+	taskID := cb.Tasks[0].ID
+	fence := cb.Lease.FenceToken
+
+	grantResp := h.doReq(t, http.MethodPost, "/api/v1/worker/tasks/"+taskID+"/artifact-grant", map[string]any{
+		"fence_token": fence,
+		"filename":    "stream.bin",
+	}, workerHeaders("stream-node"))
+	var grant struct {
+		UploadURL string `json:"upload_url"`
+	}
+	_ = json.NewDecoder(grantResp.Body).Decode(&grant)
+	grantResp.Body.Close()
+
+	payload := bytes.Repeat([]byte("cgc-stream-test-"), 8192)
+	sum := sha256.Sum256(payload)
+	wantHex := hex.EncodeToString(sum[:])
+
+	putHdrs := workerHeaders("stream-node")
+	putHdrs["Content-Type"] = "application/octet-stream"
+	upResp := h.doReq(t, http.MethodPut, grant.UploadURL, payload, putHdrs)
+	var saved model.TaskArtifact
+	_ = json.NewDecoder(upResp.Body).Decode(&saved)
+	upResp.Body.Close()
+	if upResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 Created, got %d", upResp.StatusCode)
+	}
+	if saved.SHA256 != wantHex || saved.SizeBytes != int64(len(payload)) {
+		t.Fatalf("unexpected artifact metadata: got sha=%s size=%d, want sha=%s size=%d", saved.SHA256, saved.SizeBytes, wantHex, len(payload))
+	}
+
+	diskPath := filepath.Join(h.artDir, taskID, "stream.bin")
+	diskBytes, err := os.ReadFile(diskPath)
+	if err != nil || !bytes.Equal(diskBytes, payload) {
+		t.Fatalf("disk artifact mismatch: err=%v len=%d", err, len(diskBytes))
+	}
+	entries, err := os.ReadDir(filepath.Join(h.artDir, taskID))
+	if err != nil || len(entries) != 1 || entries[0].Name() != "stream.bin" {
+		t.Fatalf("expected only stream.bin in task dir (no temp residue), got %v (err=%v)", entries, err)
+	}
+}
+
+// 20. S4: Streaming artifact upload exceeding 64 MiB returns 413 ARTIFACT_TOO_LARGE and cleans temp files.
+func TestArtifactStreamingUploadExceedsLimitReturns413AndCleansTemp(t *testing.T) {
+	h := newHarness(t)
+
+	l := h.doReq(t, http.MethodPost, "/api/v1/worker/nodes/limit-node/lease", map[string]any{
+		"hostname":  "limit-node",
+		"holder_id": "holder-1",
+	}, workerHeaders("limit-node"))
+	l.Body.Close()
+
+	cr := h.doReq(t, http.MethodPost, "/api/v1/tasks", map[string]any{
+		"node_ids": []string{"limit-node"},
+		"action":   map[string]any{"type": "click"},
+	}, operatorHeaders())
+	cr.Body.Close()
+
+	claim := h.doReq(t, http.MethodPost, "/api/v1/worker/nodes/limit-node/lease", map[string]any{
+		"hostname":  "limit-node",
+		"holder_id": "holder-1",
+	}, workerHeaders("limit-node"))
+	var cb struct {
+		Lease model.NodeLease   `json:"lease"`
+		Tasks []model.FleetTask `json:"tasks"`
+	}
+	_ = json.NewDecoder(claim.Body).Decode(&cb)
+	claim.Body.Close()
+	taskID := cb.Tasks[0].ID
+	fence := cb.Lease.FenceToken
+
+	grantResp := h.doReq(t, http.MethodPost, "/api/v1/worker/tasks/"+taskID+"/artifact-grant", map[string]any{
+		"fence_token": fence,
+		"filename":    "too-big.bin",
+	}, workerHeaders("limit-node"))
+	var grant struct {
+		UploadURL string `json:"upload_url"`
+	}
+	_ = json.NewDecoder(grantResp.Body).Decode(&grant)
+	grantResp.Body.Close()
+
+	putHdrs := workerHeaders("limit-node")
+	putHdrs["Content-Type"] = "application/octet-stream"
+	oversized := io.LimitReader(zeroByteReader{}, (64<<20)+1)
+	upResp := h.doReq(t, http.MethodPut, grant.UploadURL, oversized, putHdrs)
+	var errBody map[string]any
+	_ = json.NewDecoder(upResp.Body).Decode(&errBody)
+	upResp.Body.Close()
+	if upResp.StatusCode != http.StatusRequestEntityTooLarge || errBody["error"] != "ARTIFACT_TOO_LARGE" {
+		t.Fatalf("expected 413 ARTIFACT_TOO_LARGE, got status=%d body=%v", upResp.StatusCode, errBody)
+	}
+
+	entries, err := os.ReadDir(filepath.Join(h.artDir, taskID))
+	if err != nil {
+		t.Fatalf("readdir task artifact dir: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected zero leftover files after 413, found %d", len(entries))
+	}
+}
+
+// 21. S4 Harden: Stale-fence upload to existing filename must not overwrite or delete prior committed artifact.
+func TestArtifactStaleFenceUploadPreservesExistingArtifact(t *testing.T) {
+	h := newHarness(t)
+
+	l1 := h.doReq(t, http.MethodPost, "/api/v1/worker/nodes/race-node/lease", map[string]any{
+		"hostname":  "race-node",
+		"holder_id": "holder-1",
+	}, workerHeaders("race-node"))
+	l1.Body.Close()
+
+	cr := h.doReq(t, http.MethodPost, "/api/v1/tasks", map[string]any{
+		"node_ids": []string{"race-node"},
+		"action":   map[string]any{"type": "click"},
+	}, operatorHeaders())
+	cr.Body.Close()
+
+	claim := h.doReq(t, http.MethodPost, "/api/v1/worker/nodes/race-node/lease", map[string]any{
+		"hostname":  "race-node",
+		"holder_id": "holder-1",
+	}, workerHeaders("race-node"))
+	var cb struct {
+		Lease model.NodeLease   `json:"lease"`
+		Tasks []model.FleetTask `json:"tasks"`
+	}
+	_ = json.NewDecoder(claim.Body).Decode(&cb)
+	claim.Body.Close()
+	taskID := cb.Tasks[0].ID
+	fence := cb.Lease.FenceToken
+
+	grantResp := h.doReq(t, http.MethodPost, "/api/v1/worker/tasks/"+taskID+"/artifact-grant", map[string]any{
+		"fence_token": fence,
+		"filename":    "keep.bin",
+	}, workerHeaders("race-node"))
+	var grant struct {
+		UploadURL string `json:"upload_url"`
+	}
+	_ = json.NewDecoder(grantResp.Body).Decode(&grant)
+	grantResp.Body.Close()
+
+	// First valid upload commits v1 to disk.
+	v1 := []byte("committed-v1-payload")
+	putHdrs := workerHeaders("race-node")
+	putHdrs["Content-Type"] = "application/octet-stream"
+	r1 := h.doReq(t, http.MethodPut, grant.UploadURL, v1, putHdrs)
+	r1.Body.Close()
+	if r1.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 for v1 upload, got %d", r1.StatusCode)
+	}
+
+	// Advance fence via holder-2, then attempt stale upload v2 to the same filename.
+	l2 := h.doReq(t, http.MethodPost, "/api/v1/worker/nodes/race-node/lease", map[string]any{
+		"hostname":  "race-node",
+		"holder_id": "holder-2",
+	}, workerHeaders("race-node"))
+	l2.Body.Close()
+
+	r2 := h.doReq(t, http.MethodPut, grant.UploadURL, []byte("stale-v2-overwrite"), putHdrs)
+	r2.Body.Close()
+	if r2.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 for stale v2 upload, got %d", r2.StatusCode)
+	}
+
+	// v1 on disk must remain intact and zero temp files should be left behind.
+	got, err := os.ReadFile(filepath.Join(h.artDir, taskID, "keep.bin"))
+	if err != nil || !bytes.Equal(got, v1) {
+		t.Fatalf("expected committed v1 preserved on disk, err=%v got=%q", err, string(got))
+	}
+	entries, err := os.ReadDir(filepath.Join(h.artDir, taskID))
+	if err != nil || len(entries) != 1 || entries[0].Name() != "keep.bin" {
+		t.Fatalf("expected only keep.bin in task dir, got %v (err=%v)", entries, err)
 	}
 }

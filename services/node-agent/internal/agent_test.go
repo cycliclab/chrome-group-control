@@ -459,3 +459,181 @@ func TestSelkiesFrameCapRejectsOver4MiB(t *testing.T) {
 		t.Fatalf("expected > 4 MiB frame to be rejected")
 	}
 }
+
+// S4: VerifyCompletionWithBaseline ignores pre-existing unmodified files and rejects symlinks.
+func TestVerifyCompletionBaselineAndSymlinkRejection(t *testing.T) {
+	root := t.TempDir()
+	watchDir := filepath.Join(root, "watch")
+	outsideDir := filepath.Join(root, "outside")
+	if err := os.MkdirAll(watchDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-existing file in shared watchDir.
+	oldFile := filepath.Join(watchDir, "old.pdf")
+	if err := os.WriteFile(oldFile, []byte("stale-content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	baseline, err := verify.SnapshotDir(watchDir)
+	if err != nil {
+		t.Fatalf("SnapshotDir: %v", err)
+	}
+	if _, ok := baseline["old.pdf"]; !ok {
+		t.Fatalf("expected old.pdf in baseline snapshot")
+	}
+
+	// Symlink inside watchDir pointing outside must be ignored (rejected by os.Lstat).
+	secret := filepath.Join(outsideDir, "secret.pdf")
+	if err := os.WriteFile(secret, []byte("top-secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(watchDir, "link.pdf")); err != nil {
+		t.Fatal(err)
+	}
+
+	// With only old.pdf (baseline) and link.pdf (symlink), verification must time out.
+	spec := verify.CompletionSpec{
+		WatchDir:       watchDir,
+		Glob:           "*.pdf",
+		StableWindowMs: 50,
+		TimeoutSec:     1,
+	}
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 220*time.Millisecond)
+	defer cancel1()
+	if art, err := verify.VerifyCompletionWithBaseline(ctx1, spec, 25*time.Millisecond, baseline); err == nil {
+		t.Fatalf("expected timeout when only baseline and symlink files exist, got artifact=%+v", art)
+	}
+
+	// Writing a brand-new regular file after baseline succeeds and returns the new file.
+	newPayload := []byte("fresh-task-report")
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		_ = os.WriteFile(filepath.Join(watchDir, "fresh.pdf"), newPayload, 0o644)
+	}()
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel2()
+	art, err := verify.VerifyCompletionWithBaseline(ctx2, spec, 25*time.Millisecond, baseline)
+	if err != nil {
+		t.Fatalf("expected fresh.pdf to verify, got error: %v", err)
+	}
+	if art.Filename != "fresh.pdf" || art.SizeBytes != int64(len(newPayload)) {
+		t.Fatalf("unexpected verified artifact: %+v", art)
+	}
+	sum := sha256.Sum256(newPayload)
+	if art.SHA256 != hex.EncodeToString(sum[:]) {
+		t.Fatalf("sha256 mismatch: got %s", art.SHA256)
+	}
+}
+
+// S4: UploadArtifactFile sends control-plane headers only on same-origin URLs, strips them cross-origin, and rejects symlinks.
+func TestUploadArtifactFileOriginHeaderSplit(t *testing.T) {
+	dir := t.TempDir()
+	artifactPath := filepath.Join(dir, "report.pdf")
+	payload := []byte("pdf-stream-payload")
+	if err := os.WriteFile(artifactPath, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(dir, "link.pdf")
+	if err := os.Symlink(artifactPath, linkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// External presigned-style target (cross-origin server on a different port).
+	var crossHeaders http.Header
+	crossSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		crossHeaders = r.Header.Clone()
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer crossSrv.Close()
+
+	var (
+		sameHeaders  http.Header
+		useCross     bool
+		useRedirect  bool
+	)
+	var cpSrv *httptest.Server
+	cpSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/worker/tasks/t-1/artifact-grant":
+			target := cpSrv.URL + "/api/v1/worker/tasks/t-1/artifacts/report.pdf?sig=ok"
+			if useCross {
+				target = crossSrv.URL + "/bucket/report.pdf?X-Amz-Signature=deadbeef"
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"upload_url": target,
+				"method":     "PUT",
+				"filename":   "report.pdf",
+				"expires_at": time.Now().Add(time.Minute).Format(time.RFC3339),
+			})
+		case r.Method == http.MethodPut:
+			if useRedirect {
+				http.Redirect(w, r, crossSrv.URL+"/redirected/report.pdf?sig=ext", http.StatusFound)
+				return
+			}
+			sameHeaders = r.Header.Clone()
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusCreated)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer cpSrv.Close()
+
+	c, err := client.NewClient(client.Config{
+		BaseURL:        cpSrv.URL,
+		NodeID:         "node-s4",
+		DevAuthHeaders: true,
+	})
+	if err != nil {
+		t.Fatalf("client.New: %v", err)
+	}
+
+	// 1. Symlink must be rejected before uploading.
+	if _, err := c.UploadArtifactFile(context.Background(), "t-1", 1, linkPath); err == nil {
+		t.Fatalf("expected symlink artifact upload to fail closed")
+	}
+
+	// 2. Same-origin upload keeps X-CGC-Protocol-Version and worker auth headers.
+	useCross = false
+	if _, err := c.UploadArtifactFile(context.Background(), "t-1", 1, artifactPath); err != nil {
+		t.Fatalf("same-origin upload failed: %v", err)
+	}
+	if sameHeaders.Get("X-CGC-Protocol-Version") != "1" ||
+		sameHeaders.Get("X-CGC-Role") != "worker" ||
+		sameHeaders.Get("X-CGC-Actor-ID") != "node-s4" {
+		t.Fatalf("same-origin upload missing expected headers: %v", sameHeaders)
+	}
+
+	// 3. Cross-origin upload strips Authorization, X-CGC-Role, X-CGC-Actor-ID, and X-CGC-Protocol-Version.
+	useCross = true
+	if _, err := c.UploadArtifactFile(context.Background(), "t-1", 1, artifactPath); err != nil {
+		t.Fatalf("cross-origin upload failed: %v", err)
+	}
+	for _, forbidden := range []string{"Authorization", "X-CGC-Role", "X-CGC-Actor-ID", "X-CGC-Protocol-Version"} {
+		if got := crossHeaders.Get(forbidden); got != "" {
+			t.Fatalf("cross-origin upload leaked header %s=%q", forbidden, got)
+		}
+	}
+
+	// 4. Same-origin upload redirected to a cross-origin host must also strip X-CGC-* and Authorization headers.
+	crossHeaders = nil
+	useCross = false
+	useRedirect = true
+	if _, err := c.UploadArtifactFile(context.Background(), "t-1", 1, artifactPath); err != nil {
+		t.Fatalf("cross-origin redirect upload failed: %v", err)
+	}
+	if crossHeaders == nil {
+		t.Fatalf("expected redirected request to reach cross-origin server")
+	}
+	for _, forbidden := range []string{"Authorization", "X-CGC-Role", "X-CGC-Actor-ID", "X-CGC-Protocol-Version"} {
+		if got := crossHeaders.Get(forbidden); got != "" {
+			t.Fatalf("cross-origin redirect leaked header %s=%q", forbidden, got)
+		}
+	}
+}
