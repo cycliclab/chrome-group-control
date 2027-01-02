@@ -22,8 +22,8 @@ RestartSec=5s
 KillMode=mixed
 TimeoutStopSec=30
 
-RuntimeDirectory=cgc-node-agent cgc-selkies
-RuntimeDirectoryMode=0770
+RuntimeDirectory=cgc-node-agent
+RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=yes
 RequiresMountsFor=/run/cgc-selkies/x11
 BindPaths=/run/cgc-selkies/x11:/tmp/.X11-unix

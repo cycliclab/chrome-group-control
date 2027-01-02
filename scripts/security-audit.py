@@ -222,12 +222,20 @@ def audit_protocol_header_enforcement(root: Path = REPO_ROOT) -> list[str]:
     return errors
 
 
+def _active_lines(text: str) -> str:
+    return "\n".join(
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    )
+
+
 def audit_deploy_consistency(root: Path = REPO_ROOT) -> list[str]:
     errors: list[str] = []
     if (root / "deploy/node-agent/Dockerfile").exists():
         errors.append("deploy/node-agent/Dockerfile must not exist (node-agent is host-native systemd)")
 
-    compose_text = (root / "deploy/control-plane/docker-compose.yml").read_text(encoding="utf-8")
+    compose_text = _active_lines((root / "deploy/control-plane/docker-compose.yml").read_text(encoding="utf-8"))
     for token in (
         "CGC_LISTEN_ADDR",
         "CGC_OPERATOR_TOKEN",
@@ -250,12 +258,14 @@ def audit_deploy_consistency(root: Path = REPO_ROOT) -> list[str]:
     if not tmpfiles.is_file():
         errors.append("deploy/selkies/cgc-selkies.tmpfiles.conf is missing")
     else:
-        tf_text = tmpfiles.read_text(encoding="utf-8")
-        if "/run/cgc-selkies/x11" not in tf_text or "cgc-display" not in tf_text:
-            errors.append("deploy/selkies/cgc-selkies.tmpfiles.conf must define /run/cgc-selkies/x11 with group cgc-display")
+        tf_text = _active_lines(tmpfiles.read_text(encoding="utf-8"))
+        if "d /run/cgc-selkies 0770 cgc-selkies cgc-display" not in tf_text:
+            errors.append("deploy/selkies/cgc-selkies.tmpfiles.conf must define parent /run/cgc-selkies (0770 cgc-selkies:cgc-display)")
+        if "d /run/cgc-selkies/x11 0770 cgc-selkies cgc-display" not in tf_text:
+            errors.append("deploy/selkies/cgc-selkies.tmpfiles.conf must define /run/cgc-selkies/x11 (0770 cgc-selkies:cgc-display)")
 
     for rel_unit in ("deploy/selkies/selkies.service", "deploy/node-agent/cgc-node-agent.service"):
-        unit_text = (root / rel_unit).read_text(encoding="utf-8")
+        unit_text = _active_lines((root / rel_unit).read_text(encoding="utf-8"))
         for token in (
             "PrivateTmp=true",
             "cgc-display",
@@ -267,15 +277,17 @@ def audit_deploy_consistency(root: Path = REPO_ROOT) -> list[str]:
             if token not in unit_text:
                 errors.append(f"{rel_unit} missing required host-native X11 isolation directive {token!r}")
 
-    agent_unit = (root / "deploy/node-agent/cgc-node-agent.service").read_text(encoding="utf-8")
+    agent_unit = _active_lines((root / "deploy/node-agent/cgc-node-agent.service").read_text(encoding="utf-8"))
     if "ReadWritePaths=/var/lib/cgc /opt/cgc/releases" not in agent_unit:
         errors.append("deploy/node-agent/cgc-node-agent.service must allow ReadWritePaths=/var/lib/cgc /opt/cgc/releases")
+    if "RuntimeDirectory=cgc-node-agent cgc-selkies" in agent_unit:
+        errors.append("deploy/node-agent/cgc-node-agent.service must not claim ownership of RuntimeDirectory cgc-selkies")
 
-    setup_sh = (root / "deploy/linux-node/setup-node.sh").read_text(encoding="utf-8")
+    setup_sh = _active_lines((root / "deploy/linux-node/setup-node.sh").read_text(encoding="utf-8"))
     if "enroll-tailscaled.sh" not in setup_sh:
         errors.append("deploy/linux-node/setup-node.sh must delegate to enroll-tailscaled.sh")
 
-    enroll_sh = (root / "deploy/node-installer/enroll-tailscaled.sh").read_text(encoding="utf-8")
+    enroll_sh = _active_lines((root / "deploy/node-installer/enroll-tailscaled.sh").read_text(encoding="utf-8"))
     if "--accept-dns=true" not in enroll_sh:
         errors.append("deploy/node-installer/enroll-tailscaled.sh must set --accept-dns=true")
 
