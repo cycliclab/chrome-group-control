@@ -373,14 +373,45 @@ func (c *Client) RequestArtifactGrant(ctx context.Context, taskID string, fenceT
 	return &grant, nil
 }
 
+func normalizeOriginHost(u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		}
+	}
+	if port == "" {
+		return host
+	}
+	return host + ":" + port
+}
+
+func isSameOrigin(baseRaw, targetRaw string) bool {
+	baseU, err := url.Parse(baseRaw)
+	if err != nil || baseU.Scheme == "" || baseU.Host == "" {
+		return false
+	}
+	targetU, err := url.Parse(targetRaw)
+	if err != nil {
+		return false
+	}
+	resolved := baseU.ResolveReference(targetU)
+	return strings.EqualFold(baseU.Scheme, resolved.Scheme) &&
+		normalizeOriginHost(baseU) == normalizeOriginHost(resolved)
+}
+
 // UploadArtifactFile requests an upload grant for filePath and streams the file
 // bytes via HTTP PUT to the granted upload_url, returning the verified digest.
 func (c *Client) UploadArtifactFile(ctx context.Context, taskID string, fenceToken int64, filePath string) (UploadedArtifact, error) {
-	info, err := os.Stat(filePath)
+	info, err := os.Lstat(filePath)
 	if err != nil {
-		return UploadedArtifact{}, fmt.Errorf("client: stat artifact %q: %w", filePath, err)
+		return UploadedArtifact{}, fmt.Errorf("client: lstat artifact %q: %w", filePath, err)
 	}
-	if !info.Mode().IsRegular() {
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return UploadedArtifact{}, fmt.Errorf("client: artifact %q is not a regular file", filePath)
 	}
 
@@ -396,6 +427,14 @@ func (c *Client) UploadArtifactFile(ctx context.Context, taskID string, fenceTok
 	}
 	defer func() { _ = f.Close() }()
 
+	finfo, err := f.Stat()
+	if err != nil {
+		return UploadedArtifact{}, fmt.Errorf("client: fstat artifact %q: %w", filePath, err)
+	}
+	if !os.SameFile(info, finfo) || !finfo.Mode().IsRegular() {
+		return UploadedArtifact{}, fmt.Errorf("client: artifact %q changed during open", filePath)
+	}
+
 	hasher := sha256.New()
 	reader := io.TeeReader(f, hasher)
 
@@ -407,9 +446,16 @@ func (c *Client) UploadArtifactFile(ctx context.Context, taskID string, fenceTok
 	if err != nil {
 		return UploadedArtifact{}, fmt.Errorf("client: build artifact PUT request: %w", err)
 	}
-	c.applyHeaders(req)
+	if isSameOrigin(c.baseURL, grant.UploadURL) {
+		c.applyHeaders(req)
+	} else {
+		req.Header.Del("Authorization")
+		req.Header.Del(devRoleHeader)
+		req.Header.Del(devActorIDHeader)
+		req.Header.Del(protocolVersionHeader)
+	}
 	req.Header.Set("Content-Type", "application/octet-stream")
-	req.ContentLength = info.Size()
+	req.ContentLength = finfo.Size()
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -428,6 +474,6 @@ func (c *Client) UploadArtifactFile(ctx context.Context, taskID string, fenceTok
 	return UploadedArtifact{
 		Filename:  grant.Filename,
 		SHA256:    hex.EncodeToString(hasher.Sum(nil)),
-		SizeBytes: info.Size(),
+		SizeBytes: finfo.Size(),
 	}, nil
 }

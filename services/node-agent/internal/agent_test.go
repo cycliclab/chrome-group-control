@@ -528,3 +528,91 @@ func TestVerifyCompletionBaselineAndSymlinkRejection(t *testing.T) {
 		t.Fatalf("sha256 mismatch: got %s", art.SHA256)
 	}
 }
+
+// S4: UploadArtifactFile sends control-plane headers only on same-origin URLs, strips them cross-origin, and rejects symlinks.
+func TestUploadArtifactFileOriginHeaderSplit(t *testing.T) {
+	dir := t.TempDir()
+	artifactPath := filepath.Join(dir, "report.pdf")
+	payload := []byte("pdf-stream-payload")
+	if err := os.WriteFile(artifactPath, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(dir, "link.pdf")
+	if err := os.Symlink(artifactPath, linkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// External presigned-style target (cross-origin server on a different port).
+	var crossHeaders http.Header
+	crossSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		crossHeaders = r.Header.Clone()
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer crossSrv.Close()
+
+	var (
+		sameHeaders http.Header
+		useCross    bool
+	)
+	var cpSrv *httptest.Server
+	cpSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/worker/tasks/t-1/artifact-grant":
+			target := cpSrv.URL + "/api/v1/worker/tasks/t-1/artifacts/report.pdf?sig=ok"
+			if useCross {
+				target = crossSrv.URL + "/bucket/report.pdf?X-Amz-Signature=deadbeef"
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"upload_url": target,
+				"method":     "PUT",
+				"filename":   "report.pdf",
+				"expires_at": time.Now().Add(time.Minute).Format(time.RFC3339),
+			})
+		case r.Method == http.MethodPut:
+			sameHeaders = r.Header.Clone()
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusCreated)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer cpSrv.Close()
+
+	c, err := client.NewClient(client.Config{
+		BaseURL:        cpSrv.URL,
+		NodeID:         "node-s4",
+		DevAuthHeaders: true,
+	})
+	if err != nil {
+		t.Fatalf("client.New: %v", err)
+	}
+
+	// 1. Symlink must be rejected before uploading.
+	if _, err := c.UploadArtifactFile(context.Background(), "t-1", 1, linkPath); err == nil {
+		t.Fatalf("expected symlink artifact upload to fail closed")
+	}
+
+	// 2. Same-origin upload keeps X-CGC-Protocol-Version and worker auth headers.
+	useCross = false
+	if _, err := c.UploadArtifactFile(context.Background(), "t-1", 1, artifactPath); err != nil {
+		t.Fatalf("same-origin upload failed: %v", err)
+	}
+	if sameHeaders.Get("X-CGC-Protocol-Version") != "1" ||
+		sameHeaders.Get("X-CGC-Role") != "worker" ||
+		sameHeaders.Get("X-CGC-Actor-ID") != "node-s4" {
+		t.Fatalf("same-origin upload missing expected headers: %v", sameHeaders)
+	}
+
+	// 3. Cross-origin upload strips Authorization, X-CGC-Role, X-CGC-Actor-ID, and X-CGC-Protocol-Version.
+	useCross = true
+	if _, err := c.UploadArtifactFile(context.Background(), "t-1", 1, artifactPath); err != nil {
+		t.Fatalf("cross-origin upload failed: %v", err)
+	}
+	for _, forbidden := range []string{"Authorization", "X-CGC-Role", "X-CGC-Actor-ID", "X-CGC-Protocol-Version"} {
+		if got := crossHeaders.Get(forbidden); got != "" {
+			t.Fatalf("cross-origin upload leaked header %s=%q", forbidden, got)
+		}
+	}
+}
