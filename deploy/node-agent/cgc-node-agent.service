@@ -8,8 +8,10 @@ Wants=network-online.target selkies.service
 Type=simple
 User=cgc-agent
 Group=cgc-agent
+SupplementaryGroups=cgc-display
 
 EnvironmentFile=/etc/cgc/node-agent.env
+Environment=XAUTHORITY=/run/cgc-selkies/Xauthority
 
 # A/B slot symlink layout decoupled from persistent browser profile state in /var/lib/cgc/profiles.
 WorkingDirectory=/opt/cgc/releases/current
@@ -22,6 +24,9 @@ TimeoutStopSec=30
 
 RuntimeDirectory=cgc-node-agent
 RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+RequiresMountsFor=/run/cgc-selkies/x11
+BindPaths=/run/cgc-selkies/x11:/tmp/.X11-unix
 StateDirectory=cgc
 StateDirectoryMode=0750
 
@@ -30,7 +35,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=/var/lib/cgc
+ReadWritePaths=/var/lib/cgc /opt/cgc/releases
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectKernelLogs=true

@@ -5,25 +5,56 @@
   hosts: chrome_nodes
   become: true
   vars:
-    cgc_user: cgc
+    cgc_agent_user: cgc-agent
+    cgc_selkies_user: cgc-selkies
+    cgc_display_group: cgc-display
     cgc_releases_root: /opt/cgc/releases
     cgc_data_root: /var/lib/cgc
     chrome_deb_url: "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb"
 
   tasks:
-    - name: Ensure dedicated cgc system user exists
+    - name: Ensure shared X11 display group exists
+      ansible.builtin.group:
+        name: "{{ cgc_display_group }}"
+        system: true
+
+    - name: Ensure dedicated cgc-selkies system user exists
       ansible.builtin.user:
-        name: "{{ cgc_user }}"
+        name: "{{ cgc_selkies_user }}"
+        group: "{{ cgc_display_group }}"
         system: true
         shell: /usr/sbin/nologin
         create_home: false
+
+    - name: Ensure dedicated cgc-agent system user exists
+      ansible.builtin.user:
+        name: "{{ cgc_agent_user }}"
+        groups:
+          - "{{ cgc_display_group }}"
+        append: true
+        system: true
+        shell: /usr/sbin/nologin
+        create_home: false
+
+    - name: Install systemd-tmpfiles rule for shared X11 socket directory
+      ansible.builtin.copy:
+        src: ../../selkies/cgc-selkies.tmpfiles.conf
+        dest: /etc/tmpfiles.d/cgc-selkies.conf
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Materialize /run/cgc-selkies/x11 via systemd-tmpfiles
+      ansible.builtin.command:
+        cmd: systemd-tmpfiles --create /etc/tmpfiles.d/cgc-selkies.conf
+      changed_when: false
 
     - name: Create decoupled A/B release slots and persistent Chrome data roots
       ansible.builtin.file:
         path: "{{ item }}"
         state: directory
-        owner: "{{ cgc_user }}"
-        group: "{{ cgc_user }}"
+        owner: "{{ cgc_agent_user }}"
+        group: "{{ cgc_agent_user }}"
         mode: "0750"
       loop:
         - "{{ cgc_releases_root }}"
@@ -32,7 +63,7 @@
         - "{{ cgc_data_root }}/profiles"
         - "{{ cgc_data_root }}/downloads"
 
-    - name: Install baseline OS packages for headless X11/Wayland Chrome runtime
+    - name: Install baseline OS packages for headless X11/Xvfb Chrome runtime
       ansible.builtin.apt:
         name:
           - ca-certificates
@@ -41,6 +72,9 @@
           - fonts-liberation
           - libnss3
           - xdg-utils
+          - xvfb
+          - xauth
+          - x11-utils
         state: present
         update_cache: true
 
