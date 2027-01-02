@@ -106,7 +106,7 @@ run_tailscale_up() {
     "--auth-key=file:${key_path}"
     "--advertise-tags=${CGC_NODE_TAG}"
     "--hostname=${CGC_HOSTNAME}"
-    "--accept-dns=false"
+    "--accept-dns=true"
     "--ssh=false"
   )
 

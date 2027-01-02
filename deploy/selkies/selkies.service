@@ -7,18 +7,20 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=cgc-selkies
-Group=cgc-selkies
+Group=cgc-display
 
 # Secrets and runtime backend selection (master token, display backend).
 EnvironmentFile=/etc/cgc/selkies.env
 
-# Enforce strict loopback binding even if the env file omits or overrides it.
+# Enforce strict loopback binding and X11/Xvfb isolation even if env file omits them.
 Environment=SELKIES_BIND_ADDR=127.0.0.1
+Environment=SELKIES_DISPLAY_BACKEND=xvfb
 Environment=SELKIES_WEBRTC_ENABLE=false
 Environment=SELKIES_EXTERNAL_LISTENER=false
 Environment=SELKIES_INPUT_BACKEND=native
+Environment=XAUTHORITY=/run/cgc-selkies/Xauthority
 
-# Single MPL-2.0 Rust binary hosting headless X11 (Xvfb) or Wayland (Smithay).
+# Single MPL-2.0 Rust binary hosting headless X11 (Xvfb).
 # Zero ydotool daemon dependency; auth via master token in EnvironmentFile.
 ExecStart=/opt/cgc/selkies/v2.3.1/selkies \
   --bind-addr=127.0.0.1 \
@@ -35,7 +37,10 @@ KillMode=mixed
 TimeoutStopSec=30
 
 RuntimeDirectory=cgc-selkies
-RuntimeDirectoryMode=0700
+RuntimeDirectoryMode=0770
+RuntimeDirectoryPreserve=yes
+RequiresMountsFor=/run/cgc-selkies/x11
+BindPaths=/run/cgc-selkies/x11:/tmp/.X11-unix
 StateDirectory=cgc-selkies
 StateDirectoryMode=0700
 
@@ -53,7 +58,7 @@ RestrictRealtime=true
 LockPersonality=true
 CapabilityBoundingSet=
 AmbientCapabilities=
-UMask=0077
+UMask=0007
 
 # Restrict networking strictly to Unix domain sockets and IPv4 loopback.
 RestrictAddressFamilies=AF_UNIX AF_INET

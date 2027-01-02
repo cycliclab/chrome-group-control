@@ -169,7 +169,7 @@ class TestWave1DeployConfigs(unittest.TestCase):
         text = path.read_text(encoding="utf-8")
         self.assertIn("--force-reauth", text)
         self.assertIn("--advertise-tags=", text)
-        self.assertIn("--accept-dns=false", text)
+        self.assertIn("--accept-dns=true", text)
         self.assertIn("--auth-key=file:", text)
 
 

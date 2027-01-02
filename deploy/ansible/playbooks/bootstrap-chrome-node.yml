@@ -1,27 +1,16 @@
 ---
-- name: Bootstrap Linux Chrome Group Control Nodes over Tailscale
+- name: Bootstrap Linux Chrome Group Control Nodes over Tailscale (Host-Native X11/Xvfb)
   hosts: all
   become: true
   tasks:
-    - name: Ensure uinput kernel module is loaded
-      community.general.modprobe:
-        name: uinput
-        state: present
-
-    - name: Configure udev rule for /dev/uinput access
-      ansible.builtin.copy:
-        dest: /etc/udev/rules.d/99-uinput.rules
-        content: 'KERNEL=="uinput", MODE="0660", GROUP="input"
-'
-        mode: "0644"
-
-    - name: Install Wayland headless compositor and PipeWire packages
+    - name: Install headless X11/Xvfb display runtime packages
       ansible.builtin.apt:
         name:
-          - labwc
-          - pipewire
-          - wireplumber
-          - xdg-desktop-portal-wlr
-          - wl-clipboard
+          - xvfb
+          - xauth
+          - x11-utils
+          - xclip
+          - fonts-liberation
+          - xdg-utils
         state: present
         update_cache: true
