@@ -45,7 +45,6 @@
       "description": "Declarative local polling verification spec evaluated by the Node Agent (zero CDP / zero arbitrary shell scripts).",
       "additionalProperties": false,
       "required": [
-        "watch_dir",
         "glob"
       ],
       "properties": {

@@ -443,7 +443,18 @@ func (s *Server) handleWorkerArtifactUpload(w http.ResponseWriter, r *http.Reque
 	hasher := sha256.New()
 	storageKey := filepath.ToSlash(filepath.Join(taskID, safeName))
 
-	var sizeBytes int64
+	var (
+		sizeBytes int64
+		tmpPath   string
+		destPath  string
+		keepTmp   bool
+	)
+	defer func() {
+		if tmpPath != "" && !keepTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
 	if s.cfg.ArtifactDir != "" {
 		dir := filepath.Join(s.cfg.ArtifactDir, taskID)
 		if err := os.MkdirAll(dir, 0o750); err != nil {
@@ -455,13 +466,8 @@ func (s *Server) handleWorkerArtifactUpload(w http.ResponseWriter, r *http.Reque
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "STORAGE_ERROR", "message": err.Error()})
 			return
 		}
-		tmpPath := tmpFile.Name()
-		keepTmp := false
-		defer func() {
-			if !keepTmp {
-				_ = os.Remove(tmpPath)
-			}
-		}()
+		tmpPath = tmpFile.Name()
+		destPath = filepath.Join(dir, safeName)
 
 		n, copyErr := io.Copy(io.MultiWriter(tmpFile, hasher), limited)
 		if copyErr != nil {
@@ -491,11 +497,6 @@ func (s *Server) handleWorkerArtifactUpload(w http.ResponseWriter, r *http.Reque
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "STORAGE_ERROR", "message": err.Error()})
 			return
 		}
-		if err := os.Rename(tmpPath, filepath.Join(dir, safeName)); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "STORAGE_ERROR", "message": err.Error()})
-			return
-		}
-		keepTmp = true
 		sizeBytes = n
 	} else {
 		n, copyErr := io.Copy(io.MultiWriter(io.Discard, hasher), limited)
@@ -524,9 +525,6 @@ func (s *Server) handleWorkerArtifactUpload(w http.ResponseWriter, r *http.Reque
 		SHA256:     shaHex,
 	}, fenceToken)
 	if err != nil {
-		if s.cfg.ArtifactDir != "" {
-			_ = os.Remove(filepath.Join(s.cfg.ArtifactDir, taskID, safeName))
-		}
 		switch {
 		case errors.Is(err, store.ErrStaleFenceToken):
 			s.recordAudit(r.Context(), a, "worker_artifact_upload", taskID, "DENIED", map[string]any{
@@ -542,6 +540,13 @@ func (s *Server) handleWorkerArtifactUpload(w http.ResponseWriter, r *http.Reque
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "INTERNAL_ERROR", "message": err.Error()})
 		}
 		return
+	}
+	if tmpPath != "" {
+		if err := os.Rename(tmpPath, destPath); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "STORAGE_ERROR", "message": err.Error()})
+			return
+		}
+		keepTmp = true
 	}
 	writeJSON(w, http.StatusCreated, saved)
 }

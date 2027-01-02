@@ -457,7 +457,21 @@ func (c *Client) UploadArtifactFile(ctx context.Context, taskID string, fenceTok
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.ContentLength = finfo.Size()
 
-	resp, err := c.httpClient.Do(req)
+	uploadClient := *c.httpClient
+	uploadClient.CheckRedirect = func(redirectReq *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("client: stopped after 10 redirects")
+		}
+		if !isSameOrigin(c.baseURL, redirectReq.URL.String()) {
+			redirectReq.Header.Del("Authorization")
+			redirectReq.Header.Del(devRoleHeader)
+			redirectReq.Header.Del(devActorIDHeader)
+			redirectReq.Header.Del(protocolVersionHeader)
+		}
+		return nil
+	}
+
+	resp, err := uploadClient.Do(req)
 	if err != nil {
 		return UploadedArtifact{}, fmt.Errorf("client: upload artifact %q: %w", filename, err)
 	}

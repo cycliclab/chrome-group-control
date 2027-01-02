@@ -1375,3 +1375,76 @@ func TestArtifactStreamingUploadExceedsLimitReturns413AndCleansTemp(t *testing.T
 		t.Fatalf("expected zero leftover files after 413, found %d", len(entries))
 	}
 }
+
+// 21. S4 Harden: Stale-fence upload to existing filename must not overwrite or delete prior committed artifact.
+func TestArtifactStaleFenceUploadPreservesExistingArtifact(t *testing.T) {
+	h := newHarness(t)
+
+	l1 := h.doReq(t, http.MethodPost, "/api/v1/worker/nodes/race-node/lease", map[string]any{
+		"hostname":  "race-node",
+		"holder_id": "holder-1",
+	}, workerHeaders("race-node"))
+	l1.Body.Close()
+
+	cr := h.doReq(t, http.MethodPost, "/api/v1/tasks", map[string]any{
+		"node_ids": []string{"race-node"},
+		"action":   map[string]any{"type": "click"},
+	}, operatorHeaders())
+	cr.Body.Close()
+
+	claim := h.doReq(t, http.MethodPost, "/api/v1/worker/nodes/race-node/lease", map[string]any{
+		"hostname":  "race-node",
+		"holder_id": "holder-1",
+	}, workerHeaders("race-node"))
+	var cb struct {
+		Lease model.NodeLease   `json:"lease"`
+		Tasks []model.FleetTask `json:"tasks"`
+	}
+	_ = json.NewDecoder(claim.Body).Decode(&cb)
+	claim.Body.Close()
+	taskID := cb.Tasks[0].ID
+	fence := cb.Lease.FenceToken
+
+	grantResp := h.doReq(t, http.MethodPost, "/api/v1/worker/tasks/"+taskID+"/artifact-grant", map[string]any{
+		"fence_token": fence,
+		"filename":    "keep.bin",
+	}, workerHeaders("race-node"))
+	var grant struct {
+		UploadURL string `json:"upload_url"`
+	}
+	_ = json.NewDecoder(grantResp.Body).Decode(&grant)
+	grantResp.Body.Close()
+
+	// First valid upload commits v1 to disk.
+	v1 := []byte("committed-v1-payload")
+	putHdrs := workerHeaders("race-node")
+	putHdrs["Content-Type"] = "application/octet-stream"
+	r1 := h.doReq(t, http.MethodPut, grant.UploadURL, v1, putHdrs)
+	r1.Body.Close()
+	if r1.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 for v1 upload, got %d", r1.StatusCode)
+	}
+
+	// Advance fence via holder-2, then attempt stale upload v2 to the same filename.
+	l2 := h.doReq(t, http.MethodPost, "/api/v1/worker/nodes/race-node/lease", map[string]any{
+		"hostname":  "race-node",
+		"holder_id": "holder-2",
+	}, workerHeaders("race-node"))
+	l2.Body.Close()
+
+	r2 := h.doReq(t, http.MethodPut, grant.UploadURL, []byte("stale-v2-overwrite"), putHdrs)
+	r2.Body.Close()
+	if r2.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 for stale v2 upload, got %d", r2.StatusCode)
+	}
+
+	// v1 on disk must remain intact and zero temp files should be left behind.
+	got, err := os.ReadFile(filepath.Join(h.artDir, taskID, "keep.bin"))
+	if err != nil || !bytes.Equal(got, v1) {
+		t.Fatalf("expected committed v1 preserved on disk, err=%v got=%q", err, string(got))
+	}
+	entries, err := os.ReadDir(filepath.Join(h.artDir, taskID))
+	if err != nil || len(entries) != 1 || entries[0].Name() != "keep.bin" {
+		t.Fatalf("expected only keep.bin in task dir, got %v (err=%v)", entries, err)
+	}
+}

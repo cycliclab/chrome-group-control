@@ -552,8 +552,9 @@ func TestUploadArtifactFileOriginHeaderSplit(t *testing.T) {
 	defer crossSrv.Close()
 
 	var (
-		sameHeaders http.Header
-		useCross    bool
+		sameHeaders  http.Header
+		useCross     bool
+		useRedirect  bool
 	)
 	var cpSrv *httptest.Server
 	cpSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -571,6 +572,10 @@ func TestUploadArtifactFileOriginHeaderSplit(t *testing.T) {
 				"expires_at": time.Now().Add(time.Minute).Format(time.RFC3339),
 			})
 		case r.Method == http.MethodPut:
+			if useRedirect {
+				http.Redirect(w, r, crossSrv.URL+"/redirected/report.pdf?sig=ext", http.StatusFound)
+				return
+			}
 			sameHeaders = r.Header.Clone()
 			_, _ = io.Copy(io.Discard, r.Body)
 			w.WriteHeader(http.StatusCreated)
@@ -613,6 +618,22 @@ func TestUploadArtifactFileOriginHeaderSplit(t *testing.T) {
 	for _, forbidden := range []string{"Authorization", "X-CGC-Role", "X-CGC-Actor-ID", "X-CGC-Protocol-Version"} {
 		if got := crossHeaders.Get(forbidden); got != "" {
 			t.Fatalf("cross-origin upload leaked header %s=%q", forbidden, got)
+		}
+	}
+
+	// 4. Same-origin upload redirected to a cross-origin host must also strip X-CGC-* and Authorization headers.
+	crossHeaders = nil
+	useCross = false
+	useRedirect = true
+	if _, err := c.UploadArtifactFile(context.Background(), "t-1", 1, artifactPath); err != nil {
+		t.Fatalf("cross-origin redirect upload failed: %v", err)
+	}
+	if crossHeaders == nil {
+		t.Fatalf("expected redirected request to reach cross-origin server")
+	}
+	for _, forbidden := range []string{"Authorization", "X-CGC-Role", "X-CGC-Actor-ID", "X-CGC-Protocol-Version"} {
+		if got := crossHeaders.Get(forbidden); got != "" {
+			t.Fatalf("cross-origin redirect leaked header %s=%q", forbidden, got)
 		}
 	}
 }
