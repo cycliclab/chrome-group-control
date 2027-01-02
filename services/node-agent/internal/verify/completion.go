@@ -41,16 +41,65 @@ type VerifiedArtifact struct {
 	SHA256    string `json:"sha256"`
 }
 
+// FileFingerprint captures the size and nanosecond modification timestamp of a regular file
+// so pre-existing unmodified files in a shared watch_dir are ignored during completion polling.
+type FileFingerprint struct {
+	Size        int64
+	ModTimeNano int64
+}
+
 type fileObservation struct {
 	size        int64
 	modTime     time.Time
 	stableSince time.Time
 }
 
-// VerifyCompletion polls spec.WatchDir for a regular file matching spec.Glob that is
+// SnapshotDir records the fingerprints of all regular, non-symlink files currently in dir.
+// If dir does not exist yet, it returns an empty map and nil error.
+func SnapshotDir(dir string) (map[string]FileFingerprint, error) {
+	out := make(map[string]FileFingerprint)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return out, nil
+		}
+		return nil, fmt.Errorf("verify: snapshot dir %q: %w", dir, err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		info, err := os.Lstat(filepath.Join(dir, name))
+		if err != nil {
+			continue
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			continue
+		}
+		out[name] = FileFingerprint{
+			Size:        info.Size(),
+			ModTimeNano: info.ModTime().UnixNano(),
+		}
+	}
+	return out, nil
+}
+
+// VerifyCompletion polls spec.WatchDir for a regular, non-symlink file matching spec.Glob that is
 // not excluded by spec.ExcludeSuffix (defaults to .crdownload, .part, .tmp), has size > 0,
 // and keeps identical size and modification time for at least spec.StableWindowMs.
 func VerifyCompletion(ctx context.Context, spec CompletionSpec, pollInterval time.Duration) (VerifiedArtifact, error) {
+	return VerifyCompletionWithBaseline(ctx, spec, pollInterval, nil)
+}
+
+// VerifyCompletionWithBaseline behaves like VerifyCompletion while ignoring any file whose name,
+// size, and nanosecond modification time match an entry in baseline.
+func VerifyCompletionWithBaseline(
+	ctx context.Context,
+	spec CompletionSpec,
+	pollInterval time.Duration,
+	baseline map[string]FileFingerprint,
+) (VerifiedArtifact, error) {
 	if strings.TrimSpace(spec.WatchDir) == "" {
 		return VerifiedArtifact{}, fmt.Errorf("%w: watch_dir is required", ErrInvalidSpec)
 	}
@@ -87,7 +136,7 @@ func VerifyCompletion(ctx context.Context, spec CompletionSpec, pollInterval tim
 	defer ticker.Stop()
 
 	for {
-		artifact, found, err := scanOnce(spec.WatchDir, spec.Glob, excludes, stableWindow, seen, time.Now())
+		artifact, found, err := scanOnce(spec.WatchDir, spec.Glob, excludes, stableWindow, seen, baseline, time.Now())
 		if err != nil {
 			return VerifiedArtifact{}, err
 		}
@@ -112,8 +161,18 @@ func scanOnce(
 	excludes []string,
 	stableWindow time.Duration,
 	seen map[string]fileObservation,
+	baseline map[string]FileFingerprint,
 	now time.Time,
 ) (VerifiedArtifact, bool, error) {
+	resolvedWatchDir, err := filepath.EvalSymlinks(watchDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			clear(seen)
+			return VerifiedArtifact{}, false, nil
+		}
+		return VerifiedArtifact{}, false, fmt.Errorf("verify: resolve watch_dir %q: %w", watchDir, err)
+	}
+
 	entries, err := os.ReadDir(watchDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -141,12 +200,28 @@ func scanOnce(
 		}
 
 		fullPath := filepath.Join(watchDir, name)
-		info, err := os.Stat(fullPath)
+		info, err := os.Lstat(fullPath)
 		if err != nil {
 			continue
 		}
-		if !info.Mode().IsRegular() || info.Size() <= 0 {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() <= 0 {
 			continue
+		}
+
+		resolvedFile, err := filepath.EvalSymlinks(fullPath)
+		if err != nil {
+			continue
+		}
+		if filepath.Dir(resolvedFile) != resolvedWatchDir {
+			continue
+		}
+
+		if baseline != nil {
+			if base, existed := baseline[name]; existed &&
+				base.Size == info.Size() &&
+				base.ModTimeNano == info.ModTime().UnixNano() {
+				continue
+			}
 		}
 
 		active[fullPath] = struct{}{}
@@ -205,11 +280,27 @@ func hasExcludedSuffix(name string, excludes []string) bool {
 }
 
 func sha256File(filePath string) (string, int64, error) {
+	linfo, err := os.Lstat(filePath)
+	if err != nil {
+		return "", 0, err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+		return "", 0, errors.New("verify: target is not a regular file")
+	}
+
 	f, err := os.Open(filePath)
 	if err != nil {
 		return "", 0, err
 	}
 	defer func() { _ = f.Close() }()
+
+	finfo, err := f.Stat()
+	if err != nil {
+		return "", 0, err
+	}
+	if !os.SameFile(linfo, finfo) || !finfo.Mode().IsRegular() {
+		return "", 0, errors.New("verify: target changed during open")
+	}
 
 	h := sha256.New()
 	n, err := io.Copy(h, f)

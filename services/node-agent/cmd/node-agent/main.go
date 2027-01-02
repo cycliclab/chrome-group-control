@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -419,13 +420,24 @@ func executeTask(
 	_ = json.Unmarshal(task.Action, &act)
 
 	reportCtx := context.WithoutCancel(ctx)
-	cfg, compSpec, hasCompSpec, err := validateTaskPaths(baseCfg, task.CompletionSpec)
+	cfg, compSpec, hasCompSpec, err := validateTaskPaths(baseCfg, task.ID, task.CompletionSpec)
 	if err != nil {
 		logger.Error("task path validation failed", "task_id", task.ID, "fence_token", task.FenceToken, "error", err)
 		_ = reportResultWithRetry(reportCtx, logger, cpClient, nil, task.ID, task.FenceToken, "failed", nil, err.Error())
 		return
 	}
 	cfg.StartURL = act.URL
+
+	var compBaseline map[string]verify.FileFingerprint
+	if hasCompSpec && compSpec.WatchDir != "" && compSpec.Glob != "" {
+		baseline, snapErr := verify.SnapshotDir(compSpec.WatchDir)
+		if snapErr != nil {
+			logger.Error("failed to snapshot completion watch_dir", "task_id", task.ID, "watch_dir", compSpec.WatchDir, "error", snapErr)
+			_ = reportResultWithRetry(reportCtx, logger, cpClient, nil, task.ID, task.FenceToken, "failed", nil, snapErr.Error())
+			return
+		}
+		compBaseline = baseline
+	}
 
 	if err := cpClient.ReportProgress(ctx, task.ID, task.FenceToken, "running"); err != nil {
 		logger.Warn("failed to report running state", "task_id", task.ID, "error", err)
@@ -450,7 +462,7 @@ func executeTask(
 		if err := cpClient.ReportProgress(ctx, task.ID, task.FenceToken, "verifying"); err != nil {
 			logger.Warn("failed to report verifying state", "task_id", task.ID, "error", err)
 		}
-		art, err := verify.VerifyCompletion(ctx, compSpec, 200*time.Millisecond)
+		art, err := verify.VerifyCompletionWithBaseline(ctx, compSpec, 200*time.Millisecond, compBaseline)
 		if err != nil {
 			_ = reportResultWithRetry(reportCtx, logger, cpClient, nil, task.ID, task.FenceToken, "failed", nil, err.Error())
 			return
@@ -576,7 +588,18 @@ func reportResultWithRetry(
 	return lastErr
 }
 
-func validateTaskPaths(baseCfg chrome.TaskConfig, rawSpec json.RawMessage) (chrome.TaskConfig, verify.CompletionSpec, bool, error) {
+func sanitizeTaskIDSegment(taskID string) (string, error) {
+	trimmed := strings.TrimSpace(taskID)
+	if trimmed == "" || trimmed == "." || trimmed == ".." {
+		return "", errors.New("task_id must not be empty or dot segment")
+	}
+	if strings.ContainsAny(trimmed, "/\\\x00") || strings.Contains(trimmed, "..") {
+		return "", errors.New("task_id contains forbidden path characters")
+	}
+	return trimmed, nil
+}
+
+func validateTaskPaths(baseCfg chrome.TaskConfig, taskID string, rawSpec json.RawMessage) (chrome.TaskConfig, verify.CompletionSpec, bool, error) {
 	cfg := baseCfg
 	cleanProfile, err := chrome.ValidateJailedPath(cfg.ProfileDir, cfg.AllowedPrefixes)
 	if err != nil {
@@ -594,12 +617,28 @@ func validateTaskPaths(baseCfg chrome.TaskConfig, rawSpec json.RawMessage) (chro
 		if err := json.Unmarshal(rawSpec, &spec); err != nil {
 			return cfg, verify.CompletionSpec{}, false, fmt.Errorf("completion_spec: invalid JSON: %w", err)
 		}
+		spec.WatchDir = strings.TrimSpace(spec.WatchDir)
+		spec.Glob = strings.TrimSpace(spec.Glob)
 		if spec.WatchDir != "" {
 			cleanWatch, err := chrome.ValidateJailedPath(spec.WatchDir, cfg.AllowedPrefixes)
 			if err != nil {
 				return cfg, verify.CompletionSpec{}, false, fmt.Errorf("completion_spec.watch_dir: %w", err)
 			}
 			spec.WatchDir = cleanWatch
+			return cfg, spec, true, nil
+		}
+		if spec.Glob != "" {
+			safeTaskID, err := sanitizeTaskIDSegment(taskID)
+			if err != nil {
+				return cfg, verify.CompletionSpec{}, false, fmt.Errorf("completion_spec.task_id: %w", err)
+			}
+			isolatedDir := filepath.Join(cfg.DownloadDir, safeTaskID)
+			cleanIsolated, err := chrome.ValidateJailedPath(isolatedDir, cfg.AllowedPrefixes)
+			if err != nil {
+				return cfg, verify.CompletionSpec{}, false, fmt.Errorf("completion_spec.isolated_download_dir: %w", err)
+			}
+			cfg.DownloadDir = cleanIsolated
+			spec.WatchDir = cleanIsolated
 			return cfg, spec, true, nil
 		}
 	}

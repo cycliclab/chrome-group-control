@@ -42,7 +42,7 @@
     },
     "CompletionSpec": {
       "type": "object",
-      "description": "Declarative local inotify/stat verification spec evaluated by the Node Agent (zero CDP / zero arbitrary shell scripts).",
+      "description": "Declarative local polling verification spec evaluated by the Node Agent (zero CDP / zero arbitrary shell scripts).",
       "additionalProperties": false,
       "required": [
         "watch_dir",

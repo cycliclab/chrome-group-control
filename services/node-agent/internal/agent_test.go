@@ -459,3 +459,72 @@ func TestSelkiesFrameCapRejectsOver4MiB(t *testing.T) {
 		t.Fatalf("expected > 4 MiB frame to be rejected")
 	}
 }
+
+// S4: VerifyCompletionWithBaseline ignores pre-existing unmodified files and rejects symlinks.
+func TestVerifyCompletionBaselineAndSymlinkRejection(t *testing.T) {
+	root := t.TempDir()
+	watchDir := filepath.Join(root, "watch")
+	outsideDir := filepath.Join(root, "outside")
+	if err := os.MkdirAll(watchDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-existing file in shared watchDir.
+	oldFile := filepath.Join(watchDir, "old.pdf")
+	if err := os.WriteFile(oldFile, []byte("stale-content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	baseline, err := verify.SnapshotDir(watchDir)
+	if err != nil {
+		t.Fatalf("SnapshotDir: %v", err)
+	}
+	if _, ok := baseline["old.pdf"]; !ok {
+		t.Fatalf("expected old.pdf in baseline snapshot")
+	}
+
+	// Symlink inside watchDir pointing outside must be ignored (rejected by os.Lstat).
+	secret := filepath.Join(outsideDir, "secret.pdf")
+	if err := os.WriteFile(secret, []byte("top-secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(watchDir, "link.pdf")); err != nil {
+		t.Fatal(err)
+	}
+
+	// With only old.pdf (baseline) and link.pdf (symlink), verification must time out.
+	spec := verify.CompletionSpec{
+		WatchDir:       watchDir,
+		Glob:           "*.pdf",
+		StableWindowMs: 50,
+		TimeoutSec:     1,
+	}
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 220*time.Millisecond)
+	defer cancel1()
+	if art, err := verify.VerifyCompletionWithBaseline(ctx1, spec, 25*time.Millisecond, baseline); err == nil {
+		t.Fatalf("expected timeout when only baseline and symlink files exist, got artifact=%+v", art)
+	}
+
+	// Writing a brand-new regular file after baseline succeeds and returns the new file.
+	newPayload := []byte("fresh-task-report")
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		_ = os.WriteFile(filepath.Join(watchDir, "fresh.pdf"), newPayload, 0o644)
+	}()
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel2()
+	art, err := verify.VerifyCompletionWithBaseline(ctx2, spec, 25*time.Millisecond, baseline)
+	if err != nil {
+		t.Fatalf("expected fresh.pdf to verify, got error: %v", err)
+	}
+	if art.Filename != "fresh.pdf" || art.SizeBytes != int64(len(newPayload)) {
+		t.Fatalf("unexpected verified artifact: %+v", art)
+	}
+	sum := sha256.Sum256(newPayload)
+	if art.SHA256 != hex.EncodeToString(sum[:]) {
+		t.Fatalf("sha256 mismatch: got %s", art.SHA256)
+	}
+}

@@ -416,7 +416,7 @@ func TestValidateTaskPathsRejectsOutOfBoundsWatchDir(t *testing.T) {
 	}
 
 	badSpec := json.RawMessage(`{"watch_dir":"` + outside + `","glob":"*.pdf"}`)
-	if _, _, _, err := validateTaskPaths(cfg, badSpec); err == nil {
+	if _, _, _, err := validateTaskPaths(cfg, "task-1", badSpec); err == nil {
 		t.Fatalf("expected out-of-bounds watch_dir to fail validation")
 	}
 
@@ -425,18 +425,18 @@ func TestValidateTaskPathsRejectsOutOfBoundsWatchDir(t *testing.T) {
 		t.Fatalf("symlink: %v", err)
 	}
 	symSpec := json.RawMessage(`{"watch_dir":"` + link + `","glob":"*"}`)
-	if _, _, _, err := validateTaskPaths(cfg, symSpec); err == nil {
+	if _, _, _, err := validateTaskPaths(cfg, "task-1", symSpec); err == nil {
 		t.Fatalf("expected symlink-escaping watch_dir to fail validation")
 	}
 
 	malformedSpec := json.RawMessage(`{"watch_dir":`)
-	if _, _, _, err := validateTaskPaths(cfg, malformedSpec); err == nil {
+	if _, _, _, err := validateTaskPaths(cfg, "task-1", malformedSpec); err == nil {
 		t.Fatalf("expected malformed completion_spec JSON to fail closed")
 	}
 
 	goodWatch := filepath.Join(jail, "download", "task1")
 	goodSpec := json.RawMessage(`{"watch_dir":"` + goodWatch + `","glob":"*.pdf"}`)
-	_, spec, hasSpec, err := validateTaskPaths(cfg, goodSpec)
+	_, spec, hasSpec, err := validateTaskPaths(cfg, "task-1", goodSpec)
 	if err != nil || !hasSpec || spec.WatchDir != goodWatch {
 		t.Fatalf("expected valid watch_dir, got err=%v hasSpec=%v spec=%+v", err, hasSpec, spec)
 	}
@@ -551,5 +551,33 @@ func TestExecuteTaskActionWiresWatchdogAcrossKeyboardAndMouse(t *testing.T) {
 	}
 	if !sawKeyUpControl || !sawMouseUpLeft {
 		t.Fatalf("expected watchdog to emit canonical key_up(Control) & mouse_up(left), got actions=%+v", actions)
+	}
+}
+
+func TestValidateTaskPathsIsolatesDownloadDirWhenWatchDirEmpty(t *testing.T) {
+	base := t.TempDir()
+	jail := filepath.Join(base, "jail")
+	_ = os.MkdirAll(jail, 0o755)
+
+	cfg := chrome.TaskConfig{
+		ProfileDir:      filepath.Join(jail, "profile"),
+		DownloadDir:     filepath.Join(jail, "download"),
+		AllowedPrefixes: []string{jail},
+	}
+
+	// Empty watch_dir with glob isolates cfg.DownloadDir and spec.WatchDir to <download_dir>/<task_id>.
+	isoSpec := json.RawMessage(`{"glob":"*.pdf","stable_window_ms":200}`)
+	gotCfg, gotSpec, hasSpec, err := validateTaskPaths(cfg, "task-abc-123", isoSpec)
+	if err != nil || !hasSpec {
+		t.Fatalf("expected isolated completion spec, got err=%v hasSpec=%v", err, hasSpec)
+	}
+	wantDir := filepath.Join(jail, "download", "task-abc-123")
+	if gotCfg.DownloadDir != wantDir || gotSpec.WatchDir != wantDir {
+		t.Fatalf("expected isolated dir %q, got download=%q watch=%q", wantDir, gotCfg.DownloadDir, gotSpec.WatchDir)
+	}
+
+	// Unsafe taskID must fail closed when isolating download dir.
+	if _, _, _, err := validateTaskPaths(cfg, "../escape", isoSpec); err == nil {
+		t.Fatalf("expected unsafe taskID to fail closed")
 	}
 }
